@@ -63,7 +63,12 @@ public class ScintillatorResponse extends DetectorResponse {
                 response.setPosition(x, y, z);
                 response.setEnergy(bank.getFloat("energy", row));
                 response.setTime(bank.getFloat("time", row));
-                response.setStatus(bank.getInt("status",row));
+                // Event building and REC responses use the original BAND classification.
+                if (type == DetectorType.BAND) {
+                    response.setStatus(BandHitStatus.classification(bank.getShort("status", row)));
+                } else {
+                    response.setStatus(bank.getInt("status", row));
+                }
 
                 // BAND hits do not have path length in bar:
                 if (type != DetectorType.BAND) {

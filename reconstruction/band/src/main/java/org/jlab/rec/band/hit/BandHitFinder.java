@@ -16,12 +16,27 @@ import org.jlab.rec.band.constants.Parameters;
 
 public class BandHitFinder {
 
+    private final int laserMinHits;
+
+    public BandHitFinder() {
+        this(0);
+    }
+
+    /** @param laserMinHits inclusive laser threshold, or zero to use the calibration cut */
+    public BandHitFinder(int laserMinHits) {
+        if (laserMinHits < 0) {
+            throw new IllegalArgumentException("bandLaserMinHits must be a nonnegative integer");
+        }
+        this.laserMinHits = laserMinHits;
+    }
+
     /**
      * C++-equivalent calibrated bars using an immutable run-scoped snapshot.
      * Keeps unrounded hit values for the later neutron selector. The one-argument
      * overload retains the legacy calibration and reconstruction behavior.
      */
     public ArrayList<BandHit> findGoodHits(ArrayList<BandHitCandidate> candidates, BandCalibration calibration) {
+        // Sort by detector key while retaining source PMT row indices for the HIPO links.
         Map<Integer,Integer> indices=new TreeMap<>();
         for(int i=0;i<candidates.size();i++) {
             BandHitCandidate p=candidates.get(i);
@@ -76,11 +91,6 @@ public class BandHitFinder {
         return p.GetAmpl()!=0 && p.GetAdc()!=0 && p.GetFtdc()!=0 && p.GetTimeCorr()!=0 && corrected!=0;
     }
 
-
-
-	public BandHitFinder(){
-		// empty constructor
-	}
 
 	/** author:  Efrain Segarra, Florian Hauenstein.
 	 This class contains the core of the code. The find hits method reconstruct good band hits from raw hits
@@ -433,37 +443,31 @@ public class BandHitFinder {
         return advancedHitFinder(coincidences,hasvetohit,CalibrationConstantsLoader.CUT_NHITS_BAND,CalibrationConstantsLoader.CUT_LASERHITS_BAND);
     }
 
-    public ArrayList<BandHit> advancedHitFinder(ArrayList<BandHit> coincidences, boolean hasvetohit, int hitCut, int laserCut)
-    {
+    /**
+     * Copy the event classification to every reconstructed hit. The count includes
+     * veto hits. Laser status takes precedence over the veto and routes the event's
+     * rows to BAND::laser. The calibration cut historically uses a strict comparison.
+     */
+    public ArrayList<BandHit> advancedHitFinder(ArrayList<BandHit> coincidences,
+            boolean hasVetoHit, int hitCut, int laserCut) {
+        int count = coincidences.size();
+        boolean laser = laserMinHits > 0 ? count >= laserMinHits : count > laserCut;
+        int status;
+        if (laser) {
+            status = 1;
+        } else if (hasVetoHit) {
+            status = 3;
+        } else if (count < hitCut) {
+            status = 0;
+        } else {
+            status = 2;
+        }
 
-		/** author:  Efrain Segarra, Florian Hauenstein
-		 * Currently this function sets status flags for EACH hit in an event. This depends on the length of the BandHit array and
-		 * 	if a veto hit was found in the data from the findGoodHits function. Laserhits will get status 1. The rest either 0, 2 or 3
-		 **/
-
-
-		ArrayList<BandHit> betterHits = new ArrayList<BandHit>();
-		int status_temp = -1; 
-		//Set status bits for each hit, good hit status is 0 for each hit when #hits is < bandhits (standard 5).
-		//If #hits > laserhitcutvalue (standard 100), status will be set to 1 (laser hits), other possibilities it will be 2
-		//If there will be a veto hit the status values are changed to 3 from 0 or 2 (exlude if laser hit
-		
-		if (coincidences.size() > laserCut) { status_temp = 1; } //laser hits
-		else if (coincidences.size() < hitCut) { status_temp = 0; } //coincidences.size > 0 is already checked before advanceHitFinder is called
-		else { status_temp = 2; } //cosmics or other data, no veto hit
-		
-		//if hasvetohit flag is true and it is not a laser hit set status to 3 for all hits
-		if (hasvetohit && status_temp != 1) { status_temp = 3; }
-		
-		
-		for( int hit = 0 ; hit < coincidences.size() ; hit++){
-			BandHit thisHit = coincidences.get(hit);
-			thisHit.SetStatus(status_temp);	
-			betterHits.add( thisHit );
-		}
-		return betterHits;
-	}
-
-
-
+        ArrayList<BandHit> classified = new ArrayList<>(count);
+        for (BandHit hit : coincidences) {
+            hit.SetStatus(status);
+            classified.add(hit);
+        }
+        return classified;
+    }
 } // BandHitFinder

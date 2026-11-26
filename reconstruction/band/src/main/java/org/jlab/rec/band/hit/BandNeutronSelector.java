@@ -56,6 +56,7 @@ public final class BandNeutronSelector {
         for (int i : ordered) {
             BandHit h = bars.get(i);
             if (h.GetLayer() == 6) continue;
+            // Where layer 5 is absent, a layer-4 hit can be blocked directly by a veto.
             int delta = h.GetLayer() == 4 && (h.GetSector() == 5
                     || ((h.GetSector() == 3 || h.GetSector() == 4) && h.GetComponent() == 6)) ? 2 : 1;
             for (int j : ordered) {
@@ -79,6 +80,7 @@ public final class BandNeutronSelector {
             BandHit h = bars.get(a), other = bars.get(b);
             if (h.GetLayer() == other.GetLayer() && Math.abs(h.GetY() - other.GetY()) <= 8
                     && Math.abs(h.GetX() - other.GetX()) <= 15 && Math.abs(tof[a] - tof[b]) <= 3) {
+                // On an exact time tie, C++ chooses the second hit in detector order.
                 lead = tof[a] < tof[b] ? a : b; decision = 2;
             }
         }

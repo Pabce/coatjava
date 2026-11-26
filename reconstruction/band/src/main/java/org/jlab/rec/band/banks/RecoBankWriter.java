@@ -4,61 +4,34 @@ import static org.jlab.rec.band.util.BandIdentifiers.barId;
 
 import java.util.ArrayList;
 
+import org.jlab.clas.detector.BandHitStatus;
 import org.jlab.io.base.DataBank;
 import org.jlab.io.base.DataEvent;
 import org.jlab.rec.band.hit.BandHit;
 import org.jlab.rec.band.hit.BandHitCandidate;
+import org.jlab.rec.band.hit.BandNeutronSelector;
 import org.jlab.rec.band.constants.CalibrationConstantsLoader;
 
 
 
 public class RecoBankWriter {
 
-    /** Optional diagnostic interface; existing hit rows and status codes are retained. */
-    public static void appendNeutronBanks(DataEvent event, ArrayList<BandHit> bars,
-            org.jlab.rec.band.hit.BandNeutronSelector.Result result) {
-        DataBank summary=event.createBank("BAND::neutrons",1);
-        DataBank details=bars.isEmpty() ? null:event.createBank("BAND::neutronHits",bars.size());
-        if(summary==null || (!bars.isEmpty() && details==null))
-            throw new IllegalStateException("Missing BAND neutron schemas in output dictionary");
-        byte source=(byte)(!bars.isEmpty() && bars.get(0).GetStatus()==1 ? 1:0);
-        summary.setByte("decision",0,(byte)result.decision());
-        summary.setByte("source",0,source);
-        summary.setShort("nEligible",0,(short)result.eligibleCount());
-        summary.setShort("nSurvivors",0,(short)result.survivorCount());
-        summary.setShort("lead",0,(short)result.leadRow());
-        summary.setShort("leadId",0,(short)result.leadId());
-        for(var h:result.hits()) {
-            int i=h.row();
-            details.setShort("hitIndex",i,(short)i);
-            details.setShort("barId",i,(short)h.barId());
-            details.setByte("eligible",i,(byte)(h.eligible()?1:0));
-            details.setByte("survivor",i,(byte)(h.survivor()?1:0));
-            details.setShort("blocker",i,(short)h.blocker());
-            details.setDouble("energy",i,h.energy());
-            details.setDouble("tof",i,h.tof());
-            details.setDouble("x",i,h.x());
-            details.setDouble("y",i,h.y());
-        }
-        event.appendBank(summary);
-        if(details!=null) event.appendBank(details);
+    public static DataBank fillBandHitBanks(DataEvent event, ArrayList<BandHit> hitlist) {
+        return fillBandHitBanks(event, hitlist, null);
     }
 
+    private static DataBank fillBandHitBanks(DataEvent event, ArrayList<BandHit> hitlist,
+            BandNeutronSelector.Result neutron) {
+        if (hitlist == null || hitlist.isEmpty()) return null;
 
-	// write useful information in the bank
-	public static DataBank fillBandHitBanks(DataEvent event, ArrayList<BandHit> hitlist) {
-
-		if (hitlist == null) {
-			return null;
-		}
-		//Get status for first hit. If it is 1 assume that the BandHit array contains laser hits
-		short test_status = (short) hitlist.get(0).GetStatus();
+		// Every reconstructed hit carries the same event classification.
+		boolean laser = hitlist.get(0).GetStatus() == 1;
 		
 		DataBank bank;
-		if (test_status == 1) { //Initialize BAND::laser if status is  1 of the first hit
+		if (laser) {
 			bank =  event.createBank("BAND::laser", hitlist.size());
 		}
-		else { //in all other cases the data is something else (cosmics or real data)->Store in BAND::hits
+		else {
 			bank =  event.createBank("BAND::hits", hitlist.size());
 		}
 		
@@ -108,7 +81,13 @@ public class RecoBankWriter {
 			bank.setShort("indexLpmt",i, (short) hitlist.get(i).GetIndexLpmt());
 			bank.setShort("indexRpmt",i, (short) hitlist.get(i).GetIndexRpmt()); 
 
-			bank.setShort("status",i, (short) hitlist.get(i).GetStatus());
+            int status = hitlist.get(i).GetStatus();
+            if (!laser && neutron != null) {
+                // leadRow indexes this same unfiltered, unreordered hit list.
+                int digit = i == neutron.leadRow() ? neutron.decision() : 0;
+                status = BandHitStatus.encode(status, digit);
+            }
+            bank.setShort("status", i, (short) status);
 		}
 		return bank;
 
@@ -152,6 +131,12 @@ public class RecoBankWriter {
 	
 
 	public static void appendBANDBanks(DataEvent event,ArrayList<BandHitCandidate> candidatelist, ArrayList<BandHit> hitlist) {
+        appendBANDBanks(event, candidatelist, hitlist, null);
+    }
+
+    /** Serialize neutron selection as part of the hit row without changing hit ordering or links. */
+    public static void appendBANDBanks(DataEvent event, ArrayList<BandHitCandidate> candidatelist,
+            ArrayList<BandHit> hitlist, BandNeutronSelector.Result neutron) {
 
 		//check if candidatelist is not empty (just to be sure, this is also checked in BANDEngine.
 		if(candidatelist.size()>0){
@@ -165,7 +150,7 @@ public class RecoBankWriter {
 		}
 		//check if hitlist is not empty
 		if(hitlist.size()>0){
-			DataBank hits = fillBandHitBanks((DataEvent) event, hitlist); 
+			DataBank hits = fillBandHitBanks(event, hitlist, neutron);
 			if (hits != null) {
 				event.appendBank(hits);
 			}
