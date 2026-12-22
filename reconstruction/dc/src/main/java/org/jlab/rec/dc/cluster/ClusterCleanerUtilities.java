@@ -440,141 +440,22 @@ public class ClusterCleanerUtilities {
             arrayOfClus.add(negNotLRClus);
             arrayOfClus.get(0).addAll(okClus);
             arrayOfClus.get(1).addAll(okClus);
-        }
-        if (index == 2) {
-            for (int i1 = 0; i1 < totNotLRClus.size(); i1++) {
-                for (int i2 = 2; i2 < totNotLRClus.size(); i2++) {
-                    if (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i2).get_Id()) {
-                        continue;
-                    }
-                    FittedCluster newClus = new FittedCluster(fClus.getBaseCluster());
-                    newClus.addAll(okClus);
-                    newClus.add(totNotLRClus.get(i1));
-                    newClus.add(totNotLRClus.get(i2));
-                    arrayOfClus.add(newClus);
+        } else {
+            // The legacy nested loops enumerate the same two choices per hit but
+            // spend most iterations rejecting duplicate hit IDs.  The bit mask
+            // produces the identical lexicographic candidate order directly:
+            // the last unresolved hit varies fastest, just as in the old loops.
+            for (int combination = 0; combination < arraySize; combination++) {
+                FittedCluster newClus = new FittedCluster(fClus.getBaseCluster());
+                newClus.addAll(okClus);
+                for (int unresolved = 0; unresolved < index; unresolved++) {
+                    int choice = (combination >>> (index - unresolved - 1)) & 1;
+                    newClus.add(totNotLRClus.get(2 * unresolved + choice));
                 }
+                arrayOfClus.add(newClus);
             }
         }
 
-        if (index == 3) {
-            for (int i1 = 0; i1 < totNotLRClus.size(); i1++) {
-                for (int i2 = 2; i2 < totNotLRClus.size(); i2++) {
-                    for (int i3 = 4; i3 < totNotLRClus.size(); i3++) {
-                        if ((totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i2).get_Id())
-                                || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i3).get_Id())
-                                || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i3).get_Id())) {
-                            continue;
-                        }
-                        FittedCluster newClus = new FittedCluster(fClus.getBaseCluster());
-                        newClus.addAll(okClus);
-                        newClus.add(totNotLRClus.get(i1));
-                        newClus.add(totNotLRClus.get(i2));
-                        newClus.add(totNotLRClus.get(i3));
-                        arrayOfClus.add(newClus);
-                    }
-                }
-            }
-        }
-
-        if (index == 4) {
-            for (int i1 = 0; i1 < totNotLRClus.size(); i1++) {
-                for (int i2 = 2; i2 < totNotLRClus.size(); i2++) {
-                    for (int i3 = 4; i3 < totNotLRClus.size(); i3++) {
-                        for (int i4 = 6; i4 < totNotLRClus.size(); i4++) {
-                            if ((totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i2).get_Id())
-                                    || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i3).get_Id())
-                                    || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i4).get_Id())
-                                    || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i3).get_Id())
-                                    || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i4).get_Id())
-                                    || (totNotLRClus.get(i3).get_Id() == totNotLRClus.get(i4).get_Id())) {
-                                continue;
-                            }
-                            FittedCluster newClus = new FittedCluster(fClus.getBaseCluster());
-                            newClus.addAll(okClus);
-                            newClus.add(totNotLRClus.get(i1));
-                            newClus.add(totNotLRClus.get(i2));
-                            newClus.add(totNotLRClus.get(i3));
-                            newClus.add(totNotLRClus.get(i4));
-                            arrayOfClus.add(newClus);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (index == 5) {
-            for (int i1 = 0; i1 < totNotLRClus.size(); i1++) {
-                for (int i2 = 2; i2 < totNotLRClus.size(); i2++) {
-                    for (int i3 = 4; i3 < totNotLRClus.size(); i3++) {
-                        for (int i4 = 6; i4 < totNotLRClus.size(); i4++) {
-                            for (int i5 = 8; i5 < totNotLRClus.size(); i5++) {
-                                if ((totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i2).get_Id())
-                                        || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i3).get_Id())
-                                        || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i4).get_Id())
-                                        || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i5).get_Id())
-                                        || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i3).get_Id())
-                                        || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i4).get_Id())
-                                        || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i5).get_Id())
-                                        || (totNotLRClus.get(i3).get_Id() == totNotLRClus.get(i4).get_Id())
-                                        || (totNotLRClus.get(i3).get_Id() == totNotLRClus.get(i5).get_Id())
-                                        || (totNotLRClus.get(i4).get_Id() == totNotLRClus.get(i5).get_Id())) {
-                                    continue;
-                                }
-                                FittedCluster newClus = new FittedCluster(fClus.getBaseCluster());
-                                newClus.addAll(okClus);
-                                newClus.add(totNotLRClus.get(i1));
-                                newClus.add(totNotLRClus.get(i2));
-                                newClus.add(totNotLRClus.get(i3));
-                                newClus.add(totNotLRClus.get(i4));
-                                newClus.add(totNotLRClus.get(i5));
-                                arrayOfClus.add(newClus);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (index == 6) {
-            for (int i1 = 0; i1 < totNotLRClus.size(); i1++) {
-                for (int i2 = 2; i2 < totNotLRClus.size(); i2++) {
-                    for (int i3 = 4; i3 < totNotLRClus.size(); i3++) {
-                        for (int i4 = 6; i4 < totNotLRClus.size(); i4++) {
-                            for (int i5 = 8; i5 < totNotLRClus.size(); i5++) {
-                                for (int i6 = 10; i6 < totNotLRClus.size(); i6++) {
-                                    if ((totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i2).get_Id())
-                                            || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i3).get_Id())
-                                            || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i4).get_Id())
-                                            || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i5).get_Id())
-                                            || (totNotLRClus.get(i1).get_Id() == totNotLRClus.get(i6).get_Id())
-                                            || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i3).get_Id())
-                                            || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i4).get_Id())
-                                            || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i5).get_Id())
-                                            || (totNotLRClus.get(i2).get_Id() == totNotLRClus.get(i6).get_Id())
-                                            || (totNotLRClus.get(i3).get_Id() == totNotLRClus.get(i4).get_Id())
-                                            || (totNotLRClus.get(i3).get_Id() == totNotLRClus.get(i5).get_Id())
-                                            || (totNotLRClus.get(i3).get_Id() == totNotLRClus.get(i6).get_Id())
-                                            || (totNotLRClus.get(i4).get_Id() == totNotLRClus.get(i5).get_Id())
-                                            || (totNotLRClus.get(i4).get_Id() == totNotLRClus.get(i6).get_Id())
-                                            || (totNotLRClus.get(i5).get_Id() == totNotLRClus.get(i6).get_Id())) {
-                                        continue;
-                                    }
-                                    FittedCluster newClus = new FittedCluster(fClus.getBaseCluster());
-                                    newClus.addAll(okClus);
-                                    newClus.add(totNotLRClus.get(i1));
-                                    newClus.add(totNotLRClus.get(i2));
-                                    newClus.add(totNotLRClus.get(i3));
-                                    newClus.add(totNotLRClus.get(i4));
-                                    newClus.add(totNotLRClus.get(i5));
-                                    newClus.add(totNotLRClus.get(i6));
-                                    arrayOfClus.add(newClus);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         return cf.BestClusterSelector(arrayOfClus, "TSC");
 

@@ -27,6 +27,7 @@ public class MLTDEngine extends ReconstructionEngine {
     private String      outputBankPrefix = "ai";
     private String             inputBank = null;
     private String            outputBank = null;
+    private Clas12TrackFinder trackFinder = null;
     
     public MLTDEngine(){
         super("MLTD","gavalian","1.0");
@@ -68,6 +69,8 @@ public class MLTDEngine extends ReconstructionEngine {
         
         String directory = String.format("network/%d/%s", adjustedRun, networkFlavor);
         network.initZip(path,directory, files);
+        trackFinder = new Clas12TrackFinder();
+        trackFinder.setTrackingNetwork(network);
         
         //trackFinder = Clas12TrackFinder.createEJML("CLAS12DIR","etc/ejml/ejmlclas12.network");
         //classifier.setEnvDirectory("CLAS12DIR");
@@ -97,8 +100,6 @@ public class MLTDEngine extends ReconstructionEngine {
                 classifier.evaluate5(analyzer.getCombinationsPartial());
                 analyzer.analyze();
             }*/            
-            Clas12TrackFinder trackFinder = new Clas12TrackFinder();
-            trackFinder.setTrackingNetwork(network);
             trackFinder.process(hipoBank.getBank());            
             writeBank(de,trackFinder.getResults());            
         }

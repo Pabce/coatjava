@@ -1,7 +1,5 @@
 package org.jlab.rec.dc.timetodistance;
 
-import java.math.RoundingMode;
-import java.text.DecimalFormat;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -72,23 +70,32 @@ public class TimeToDistanceEstimator {
 
         double alpha1 = this.getAlphaFromAlphaIdx(binlowAlpha);	 
         double alpha2 = this.getAlphaFromAlphaIdx(binhighAlpha);
+
+        // The lower time bin depends only on t.  The original implementation
+        // recomputed it for every corner of the B/alpha interpolation grid.
+        // Compute it once and only apply the corner-specific upper clamps.
+        int binlowT = this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha);
+        int binhighT_B1_A1 = this.getTimeNextIdx(binlowT, SecIdx, SlyrIdx, binlowB, binlowAlpha);
+        int binhighT_B2_A1 = this.getTimeNextIdx(binlowT, SecIdx, SlyrIdx, binhighB, binlowAlpha);
+        int binhighT_B1_A2 = this.getTimeNextIdx(binlowT, SecIdx, SlyrIdx, binlowB, binhighAlpha);
+        int binhighT_B2_A2 = this.getTimeNextIdx(binlowT, SecIdx, SlyrIdx, binhighB, binhighAlpha);
         
         // interpolate in B:
         double f_B_alpha1_t1 = interpolateLinear(B*B, B1*B1, B2*B2, 
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binlowAlpha][this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha)],
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binlowAlpha][this.getTimeIdx(t, SecIdx, SlyrIdx, binhighB, binlowAlpha)]);
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binlowAlpha][binlowT],
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binlowAlpha][binlowT]);
         double f_B_alpha2_t1 = interpolateLinear(B*B, B1*B1, B2*B2, 
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binhighAlpha][this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binhighAlpha)],
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binhighAlpha][this.getTimeIdx(t, SecIdx, SlyrIdx, binhighB, binhighAlpha)]);
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binhighAlpha][binlowT],
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binhighAlpha][binlowT]);
         double f_B_alpha1_t2 = interpolateLinear(B*B, B1*B1, B2*B2, 
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binlowAlpha][this.getTimeNextIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha)],
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binlowAlpha][this.getTimeNextIdx(t, SecIdx, SlyrIdx, binhighB, binlowAlpha)]);
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binlowAlpha][binhighT_B1_A1],
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binlowAlpha][binhighT_B2_A1]);
         double f_B_alpha2_t2 = interpolateLinear(B*B, B1*B1, B2*B2, 
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binhighAlpha][this.getTimeNextIdx(t, SecIdx, SlyrIdx, binlowB, binhighAlpha)],
-                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binhighAlpha][this.getTimeNextIdx(t, SecIdx, SlyrIdx, binhighB, binhighAlpha)]);
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binhighAlpha][binhighT_B1_A2],
+                    TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binhighB][binhighAlpha][binhighT_B2_A2]);
          // interpolate in d for 2 values of alpha:		 
-        double f_B_alpha1_t = interpolateLinear(t, this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha)*2., this.getTimeNextIdx(t, SecIdx, SlyrIdx, binhighB, binlowAlpha)*2., f_B_alpha1_t1, f_B_alpha1_t2);
-        double f_B_alpha2_t = interpolateLinear(t, this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binhighAlpha)*2., this.getTimeNextIdx(t, SecIdx, SlyrIdx, binhighB, binhighAlpha)*2., f_B_alpha2_t1, f_B_alpha2_t2);
+        double f_B_alpha1_t = interpolateLinear(t, binlowT*2., binhighT_B2_A1*2., f_B_alpha1_t1, f_B_alpha1_t2);
+        double f_B_alpha2_t = interpolateLinear(t, binlowT*2., binhighT_B2_A2*2., f_B_alpha2_t1, f_B_alpha2_t2);
         //LOGGER.log(Level.FINE,  TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binlowAlpha][this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha)]);
         //LOGGER.log(Level.FINE, SlyrIdx+" binlowB "+binlowB+" binlowAlpha "+binlowAlpha+" t "+this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha)+" time "+t);
         //LOGGER.log(Level.FINE, TableLoader.DISTFROMTIME[SecIdx][SlyrIdx][binlowB][binhighAlpha][this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binhighAlpha)]);
@@ -153,14 +160,13 @@ public class TimeToDistanceEstimator {
      * @return time bin
      */
     public int getTimeIdx(double t1, int is, int ir, int ibfield, int icosalpha) {
-        
-        DecimalFormat df = new DecimalFormat("#");
-        df.setRoundingMode(RoundingMode.CEILING);
-       
-        int binIdx =0;
-        try{
-            binIdx = Integer.parseInt(df.format(t1/2.) ) -1; 
-        } catch (NumberFormatException e) {
+        double rounded = Math.ceil(t1 / 2.);
+        int binIdx = 0;
+        if (Double.isFinite(rounded)
+                && rounded >= Integer.MIN_VALUE
+                && rounded <= Integer.MAX_VALUE) {
+            binIdx = (int) rounded - 1;
+        } else {
             LOGGER.log(Level.WARNING, " time bin error "+t1+" ");
         }
         if(binIdx<0) {
@@ -187,13 +193,13 @@ public class TimeToDistanceEstimator {
 //            binIdx = TableLoader.maxBinIdxB;
 //        }
         int maxBinIdxB = TableLoader.BfieldValues.length-1;
-        DecimalFormat df = new DecimalFormat("#");
-        df.setRoundingMode(RoundingMode.CEILING);
-       
-        int binIdx =0;
-        try{
-            binIdx = Integer.parseInt(df.format(b1*b1) ) -1; 
-        } catch (NumberFormatException e) {
+        double rounded = Math.ceil(b1 * b1);
+        int binIdx = 0;
+        if (Double.isFinite(rounded)
+                && rounded >= Integer.MIN_VALUE
+                && rounded <= Integer.MAX_VALUE) {
+            binIdx = (int) rounded - 1;
+        } else {
             LOGGER.log(Level.WARNING, " field bin error "+b1+" ");
         }
         if(binIdx<0) {
@@ -221,8 +227,7 @@ public class TimeToDistanceEstimator {
         return binIdx;
     }
 
-    private int getTimeNextIdx(double t, int SecIdx, int SlyrIdx, int binlowB, int binlowAlpha) {
-        int binlowT = this.getTimeIdx(t, SecIdx, SlyrIdx, binlowB, binlowAlpha);  
+    private int getTimeNextIdx(int binlowT, int SecIdx, int SlyrIdx, int binlowB, int binlowAlpha) {
         int binhighT = binlowT + 1; 
 
         if(binhighT>TableLoader.maxBinIdxT[SecIdx][SlyrIdx][binlowB][binlowAlpha]) {
@@ -250,4 +255,3 @@ public class TimeToDistanceEstimator {
     }
 }
         
-

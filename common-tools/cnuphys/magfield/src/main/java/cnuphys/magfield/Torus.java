@@ -29,7 +29,7 @@ public class Torus extends MagneticField {
 	 */
 	private Torus() {
 		setCoordinateNames("phi", "rho", "z");
-		_scaleFactor = -1; // default
+		setScaleFactorRaw(-1); // default
 		_addedSolenoid = false;
 	}
 

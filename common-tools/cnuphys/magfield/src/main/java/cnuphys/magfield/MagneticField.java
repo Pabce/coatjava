@@ -124,6 +124,7 @@ public abstract class MagneticField implements IMagField {
 
 	/** Overall scale factor */
 	protected double _scaleFactor = 1.0;
+	private boolean _zeroField;
 
 	// determine whether we use interpolation or nearest neighbor
 	protected static boolean _interpolate = true;
@@ -138,11 +139,17 @@ public abstract class MagneticField implements IMagField {
 	public final void setScaleFactor(double scale) {
 		LOGGER.log(Level.INFO, "CHANGING SCALE from " + _scaleFactor + " to " + scale + "  for " + getBaseFileName());
 		if (Math.abs(scale - _scaleFactor) > TINY) {
-			_scaleFactor = scale;
+			setScaleFactorRaw(scale);
 			MagneticFields.getInstance().changedScale(this);
 		} else {
 			LOGGER.log(Level.FINE, "Ignored inconsequential scale change for " + getBaseFileName());
 		}
+	}
+
+	/** Update the scale and its derived zero-field state without notifications. */
+	final void setScaleFactorRaw(double scale) {
+		_scaleFactor = scale;
+		_zeroField = Math.abs(scale) < 1.0e-6;
 	}
 
 	@Override
@@ -211,7 +218,7 @@ public abstract class MagneticField implements IMagField {
 	 */
 	@Override
 	public boolean isZeroField() {
-		return (Math.abs(_scaleFactor) < 1.0e-6);
+		return _zeroField;
 	}
 
 	/**

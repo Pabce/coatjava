@@ -1,7 +1,6 @@
 package org.jlab.rec.tof.banks.ctof;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import org.jlab.rec.tof.hit.RawOrder;
 
@@ -333,7 +332,46 @@ public class HitReader implements IMatchedHit {
         ArrayList<BaseHit> matchLists = new ArrayList<BaseHit>();
         int debug=0;
         if (ADCandTDCLists != null) {
-            Collections.sort(ADCandTDCLists);
+            final BaseHit[] preferredADC = preferredADCPair(ADCandTDCLists);
+            ADCandTDCLists.sort((left, right) -> {
+                int result = Integer.compare(left.TDC1 + left.TDC2,
+                        right.TDC1 + right.TDC2);
+                if (result != 0) return result;
+                result = Integer.compare(left.ADC1 + left.ADC2,
+                        right.ADC1 + right.ADC2);
+                if (result != 0) return result;
+
+                // The matcher below retains the last (largest-amplitude) ADC
+                // time on each end.  Equal-amplitude pulses used to inherit
+                // HashMap identity order, so unrelated allocations could pair
+                // an early pulse on one end with a late pulse on the other.
+                // Put the mutually closest maximum-amplitude pair last.
+                if (left.ADC1 > 0 && right.ADC1 > 0) {
+                    result = Boolean.compare(left == preferredADC[0],
+                            right == preferredADC[0]);
+                    if (result != 0) return result;
+                }
+                if (left.ADC2 > 0 && right.ADC2 > 0) {
+                    result = Boolean.compare(left == preferredADC[1],
+                            right == preferredADC[1]);
+                    if (result != 0) return result;
+                }
+
+                result = Double.compare(left.ADCTime1 + left.ADCTime2,
+                        right.ADCTime1 + right.ADCTime2);
+                if (result != 0) return result;
+                result = Integer.compare(left.TDC1, right.TDC1);
+                if (result != 0) return result;
+                result = Integer.compare(left.TDC2, right.TDC2);
+                if (result != 0) return result;
+                result = Integer.compare(left.ADCbankHitIdx1, right.ADCbankHitIdx1);
+                if (result != 0) return result;
+                result = Integer.compare(left.ADCbankHitIdx2, right.ADCbankHitIdx2);
+                if (result != 0) return result;
+                result = Integer.compare(left.TDCbankHitIdx1, right.TDCbankHitIdx1);
+                if (result != 0) return result;
+                return Integer.compare(left.TDCbankHitIdx2, right.TDCbankHitIdx2);
+            });
             
             if(debug>1) { 
                 System.out.println("List of hits for matching");
@@ -516,6 +554,38 @@ public class HitReader implements IMatchedHit {
         }
 
         return matchLists;
+    }
+
+    private BaseHit[] preferredADCPair(List<BaseHit> hits) {
+        int maximumADC1 = -1;
+        int maximumADC2 = -1;
+        for (BaseHit hit : hits) {
+            maximumADC1 = Math.max(maximumADC1, hit.ADC1);
+            maximumADC2 = Math.max(maximumADC2, hit.ADC2);
+        }
+
+        BaseHit preferredADC1 = null;
+        BaseHit preferredADC2 = null;
+        double bestTimeDifference = Double.POSITIVE_INFINITY;
+        int bestIndexSum = Integer.MAX_VALUE;
+        for (BaseHit adc1 : hits) {
+            if (adc1.ADC1 != maximumADC1) continue;
+            for (BaseHit adc2 : hits) {
+                if (adc2.ADC2 != maximumADC2) continue;
+                double difference = adc1.ADCTime1 > 0 && adc2.ADCTime2 > 0
+                        ? Math.abs(adc1.ADCTime1 - adc2.ADCTime2)
+                        : Double.POSITIVE_INFINITY;
+                int indexSum = adc1.ADCbankHitIdx1 + adc2.ADCbankHitIdx2;
+                if (difference < bestTimeDifference
+                        || (difference == bestTimeDifference && indexSum < bestIndexSum)) {
+                    bestTimeDifference = difference;
+                    bestIndexSum = indexSum;
+                    preferredADC1 = adc1;
+                    preferredADC2 = adc2;
+                }
+            }
+        }
+        return new BaseHit[]{preferredADC1, preferredADC2};
     }
 
     private double getTriggerPhase(long timestamp, IndexedTable table) {

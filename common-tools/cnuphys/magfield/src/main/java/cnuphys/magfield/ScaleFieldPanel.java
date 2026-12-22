@@ -67,7 +67,7 @@ public class ScaleFieldPanel extends JPanel {
 
 			double currentSF = getField()._scaleFactor;
 			if (Math.abs(newSF - currentSF) > 1.0e-6) {
-				getField()._scaleFactor = newSF;
+				getField().setScaleFactorRaw(newSF);
 				MagneticFields.getInstance().notifyListeners();
 			}
 		} catch (Exception e) {

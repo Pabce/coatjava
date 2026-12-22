@@ -2,8 +2,8 @@ package org.jlab.rec.cvt.cluster;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
-import org.jlab.detector.base.DetectorType;
 import org.jlab.rec.cvt.hit.Hit;
 
 /**
@@ -17,102 +17,93 @@ public class ClusterFinder {
 
     }
     
-    // cluster finding algorithm
-    // the loop is done over sectors 
-    Hit[][][] HitArray;
-    int nstrip = 1200; // max number of strips
-    int nlayr = 6;
-    int nsec = 18;
-    public ArrayList<Cluster> findClusters(List<Hit> hits2) // the number of strips depends on the layer 
-    {
-        ArrayList<Cluster> clusters = new ArrayList<>();
+    private static final int MAX_STRIP = 1200;
+    private static final Comparator<Hit> MODULE_STRIP_ORDER = Comparator
+            .comparingInt(Hit::getSector)
+            .thenComparingInt(Hit::getLayer)
+            .thenComparingInt(hit -> hit.getStrip().getStrip());
 
-        // a Hit Array is used to identify clusters		
-        HitArray = new Hit[nstrip][nlayr][nsec];
-
-        // initializing non-zero Hit Array entries
-        // with valid hits
-        for (Hit hit : hits2) {
-
-            if (hit.getStrip().getStrip() == -1) {
-                continue;
+    public ArrayList<Cluster> findClusters(List<Hit> inputHits) {
+        ArrayList<Hit> validHits = new ArrayList<>(inputHits.size());
+        for (Hit hit : inputHits) {
+            int strip = hit.getStrip().getStrip();
+            int status = hit.getStrip().getStatus();
+            if (strip != -1 && !(status > 0 && status < 5)
+                    && strip > 0 && strip < MAX_STRIP) {
+                validHits.add(hit);
             }
-
-            if (hit.getStrip().getStatus()>0 && hit.getStrip().getStatus()<5) {
-                continue;
-            }
-
-            int w = hit.getStrip().getStrip();
-            int l = hit.getLayer();
-            int s = hit.getSector();
-            
-            if (w > 0 && w < nstrip) {
-                HitArray[w - 1][l - 1][s - 1] = hit; 
-            }
-
         }
-        int cid = 1;  // cluster id, will increment with each new good cluster
 
-        // for each layer and sector, a loop over the strips
-        // is done to define clusters in that module's layer
-        // clusters are delimited by strips with no hits 
-        for (int s = 0; s < nsec; s++) {
-            for (int l = 0; l < nlayr; l++) {
-                int si = 0;  // strip index in the loop
+        // The dense implementation scanned all 129,600 strip slots for each
+        // detector and event. Sort only the sparse valid hits into the same
+        // sector/layer/strip order. List.sort is stable, so retaining the last
+        // duplicate reproduces the dense arrays overwrite semantics.
+        validHits.sort(MODULE_STRIP_ORDER);
+        ArrayList<Hit> orderedHits = new ArrayList<>(validHits.size());
+        for (Hit hit : validHits) {
+            int lastIndex = orderedHits.size() - 1;
+            if (lastIndex >= 0 && sameModuleStrip(orderedHits.get(lastIndex), hit)) {
+                orderedHits.set(lastIndex, hit);
+            } else {
+                orderedHits.add(hit);
+            }
+        }
 
-                // looping over all strips
-                while (si < nstrip) {
-                    // if there's a hit, it's a cluster candidate
-                    if (HitArray[si][l][s] != null || (si < nstrip - 1 && HitArray[si + 1][l][s] != null)) { 
-                        // vector of hits in the cluster candidate
-                        ArrayList<Hit> hits = new ArrayList<>();
+        ArrayList<Cluster> clusters = new ArrayList<>();
+        int cid = 1;
+        int index = 0;
+        while (index < orderedHits.size()) {
+            Hit first = orderedHits.get(index);
+            int sector = first.getSector();
+            int layer = first.getLayer();
+            int previousStrip = first.getStrip().getStrip();
+            ArrayList<Hit> hits = new ArrayList<>();
+            hits.add(first);
+            index++;
 
-                        // adding all hits in this and all the subsequent
-                        // strip until there's a strip with no hit
-                        while ((si < nstrip - 1 && HitArray[si + 1][l][s] != null) || (HitArray[si][l][s] != null && si < nstrip)) {
-                            if (HitArray[si][l][s] != null) { // continue clustering skipping over bad hit
-                                hits.add(HitArray[si][l][s]);
-                            }
-                            si++;
-                        }
-                    
-                        // define new cluster 
-                        Cluster this_cluster = new Cluster(hits.get(0).getDetector(), hits.get(0).getType(), hits.get(0).getSector(), l + 1, cid++);
-                        this_cluster.setId(clusters.size() + 1);
-                        // add hits to the cluster
-                        this_cluster.addAll(hits); 
-                        if(hits.size()>2) {
-                            for(int hi = 1; hi<hits.size()-1; hi++) { //interpolate between neighboring strips
-                                if(hits.get(hi).getStrip().getEdep()<hits.get(hi-1).getStrip().getEdep()
-                                        && hits.get(hi).getStrip().getEdep()<hits.get(hi+1).getStrip().getEdep()) {
-                                    hits.get(hi).getStrip().setEdep(0.5*(hits.get(hi-1).getStrip().getEdep()+hits.get(hi+1).getStrip().getEdep()));
-                                }
-                            }
-                        }
-                        for (Hit h : hits) {
-                            h.setAssociatedClusterID(this_cluster.getId());
-                            //h.newClustering = true; //RDV fix me!
-                        }
-                        
-                        this_cluster.calc_CentroidParams();
-                        //if(this_cluster.getDetector()==DetectorType.BST) {
-                        //    for (Hit h : this_cluster) {
-                        //        h.newClustering = false;
-                        //    }
-                        //}
-                        Collections.sort(this_cluster);
-                       
-                        //make list of clusters
-                        clusters.add(this_cluster);
+            // A difference of two corresponds to one missing/bad strip and is
+            // included in the same cluster by the deployed dense scan.
+            while (index < orderedHits.size()) {
+                Hit hit = orderedHits.get(index);
+                int strip = hit.getStrip().getStrip();
+                if (hit.getSector() != sector || hit.getLayer() != layer
+                        || strip > previousStrip + 2) {
+                    break;
+                }
+                hits.add(hit);
+                previousStrip = strip;
+                index++;
+            }
+
+            Cluster cluster = new Cluster(first.getDetector(), first.getType(),
+                    sector, layer, cid++);
+            cluster.setId(clusters.size() + 1);
+            cluster.addAll(hits);
+            if (hits.size() > 2) {
+                for (int hitIndex = 1; hitIndex < hits.size() - 1; hitIndex++) {
+                    Hit hit = hits.get(hitIndex);
+                    double energy = hit.getStrip().getEdep();
+                    double previousEnergy = hits.get(hitIndex - 1).getStrip().getEdep();
+                    double nextEnergy = hits.get(hitIndex + 1).getStrip().getEdep();
+                    if (energy < previousEnergy && energy < nextEnergy) {
+                        hit.getStrip().setEdep(0.5 * (previousEnergy + nextEnergy));
                     }
-                    
-                    // if no hits, check for next wire coordinate
-                    si++;
                 }
             }
+            for (Hit hit : hits) {
+                hit.setAssociatedClusterID(cluster.getId());
+            }
+            cluster.calc_CentroidParams();
+            Collections.sort(cluster);
+            clusters.add(cluster);
         }
         return clusters;
+    }
 
+    private static boolean sameModuleStrip(Hit first, Hit second) {
+        return first.getSector() == second.getSector()
+                && first.getLayer() == second.getLayer()
+                && first.getStrip().getStrip() == second.getStrip().getStrip();
     }
 
 }

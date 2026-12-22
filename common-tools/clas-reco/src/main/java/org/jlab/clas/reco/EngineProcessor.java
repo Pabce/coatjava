@@ -259,6 +259,12 @@ public class EngineProcessor {
     public void processFile(String file, String output, int nskip, int nevents){
         if(file.endsWith(".hipo")==true||file.endsWith(".h5")==true
                 ||file.endsWith(".h4")==true){
+            // A standalone invocation writes COAT::config into the first event
+            // of every output file.  Preserve that file-level contract when an
+            // initialized processor is reused for a batch of input files.
+            for (ReconstructionEngine engine : this.processorEngines.values()) {
+                engine.wroteConfig = false;
+            }
             HipoDataSource reader = new HipoDataSource();
             reader.open(file);
             
@@ -314,8 +320,8 @@ public class EngineProcessor {
 
     public static void main(String[] args){
         OptionParser parser = new OptionParser("recon-util");
-        parser.addRequired("-o","output.hipo");
-        parser.addRequired("-i","input.hipo");
+        parser.addRequired("-o","output.hipo[,output2.hipo,...]");
+        parser.addRequired("-i","input.hipo[,input2.hipo,...]");
         parser.setRequiresInputList(false);
         parser.addOption("-c","0","use default configuration [0 - no, 1 - yes/default, 2 - all services] ");
         parser.addOption("-s","-1","number of events to skip");
@@ -380,6 +386,21 @@ public class EngineProcessor {
         if (parser.getOption("-S").stringValue() != null)
             proc.setBanksToKeep(parser.getOption("-S").stringValue());
 
-        proc.processFile(inputFile,outputFile,nskip,nevents);
+        String[] inputFiles = inputFile.split(",", -1);
+        String[] outputFiles = outputFile.split(",", -1);
+        if (inputFiles.length != outputFiles.length) {
+            LOGGER.log(Level.SEVERE,
+                    "Input/output batch lengths differ: {0} inputs, {1} outputs",
+                    new Object[]{inputFiles.length, outputFiles.length});
+            return;
+        }
+        for (int index = 0; index < inputFiles.length; index++) {
+            if (inputFiles[index].isEmpty() || outputFiles[index].isEmpty()) {
+                LOGGER.log(Level.SEVERE,
+                        "Empty input/output path at batch index {0}", index);
+                return;
+            }
+            proc.processFile(inputFiles[index], outputFiles[index], nskip, nevents);
+        }
     }
 }

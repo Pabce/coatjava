@@ -1391,7 +1391,17 @@ public class MagneticFields {
 	public boolean hasActiveTorus() {
 
 		if (_activeField != null) {
-			if (_activeField instanceof Torus) {
+			if (_activeField == _torus) {
+				return true;
+			} else if ((_activeField == _compositeField) || (_activeField == _rotatedCompositeField)) {
+				CompositeField field = (CompositeField) _activeField;
+				int size = field.size();
+				if ((_torus != null) && (size > 0)
+						&& ((field.get(0) == _torus) || (field.get(size - 1) == _torus))) {
+					return true;
+				}
+				return field.hasTorus();
+			} else if (_activeField instanceof Torus) {
 				return true;
 			} else if (_activeField instanceof TorusProbe) {
 				return true;
@@ -1412,7 +1422,17 @@ public class MagneticFields {
 	 */
 	public boolean hasActiveSolenoid() {
 		if (_activeField != null) {
-			if (_activeField instanceof Solenoid) {
+			if (_activeField == _solenoid) {
+				return true;
+			} else if ((_activeField == _compositeField) || (_activeField == _rotatedCompositeField)) {
+				CompositeField field = (CompositeField) _activeField;
+				int size = field.size();
+				if ((_solenoid != null) && (size > 0)
+						&& ((field.get(0) == _solenoid) || (field.get(size - 1) == _solenoid))) {
+					return true;
+				}
+				return field.hasSolenoid();
+			} else if (_activeField instanceof Solenoid) {
 				return true;
 			} else if (_activeField instanceof SolenoidProbe) {
 				return true;
