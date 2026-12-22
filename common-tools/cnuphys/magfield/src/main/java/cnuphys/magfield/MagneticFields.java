@@ -75,6 +75,31 @@ public class MagneticFields {
 
 	// which field is active
 	private IMagField _activeField;
+	private volatile boolean _hasActiveTorus;
+	private volatile boolean _hasActiveSolenoid;
+
+	private void refreshActiveFlags() {
+		IMagField af = _activeField;
+		boolean ht = false;
+		boolean hs = false;
+		if (af != null) {
+			if (af == _torus || af instanceof Torus || af instanceof TorusProbe) {
+				ht = true;
+			} else if (af == _solenoid || af instanceof Solenoid || af instanceof SolenoidProbe) {
+				hs = true;
+			} else if (af instanceof CompositeField) {
+				CompositeField cf = (CompositeField) af;
+				ht = cf.hasTorus();
+				hs = cf.hasSolenoid();
+			} else if (af instanceof CompositeProbe) {
+				CompositeProbe cp = (CompositeProbe) af;
+				ht = cp.hasTorus();
+				hs = cp.hasSolenoid();
+			}
+		}
+		_hasActiveTorus = ht;
+		_hasActiveSolenoid = hs;
+	}
 
 	// types of fields
 	public enum FieldType {
@@ -187,6 +212,7 @@ public class MagneticFields {
 		if (activeFieldWasTorus) {
 			_activeField = _torus;
 		}
+		refreshActiveFlags();
 
 		if (_torus != null) {
 			if (_compositeField != null) {
@@ -272,6 +298,7 @@ public class MagneticFields {
 		if (activeFieldWasSolenoid) {
 			_activeField = _solenoid;
 		}
+		refreshActiveFlags();
 
 		if (_solenoid != null) {
 			if (_compositeField != null) {
@@ -490,6 +517,7 @@ public class MagneticFields {
 	 */
 	public void setActiveField(IMagField field) {
 		_activeField = field;
+		refreshActiveFlags();
 	}
 
 	/**
@@ -518,6 +546,7 @@ public class MagneticFields {
 			_activeField = null;
 			break;
 		}
+		refreshActiveFlags();
 
 		notifyListeners();
 	}
@@ -1037,6 +1066,7 @@ public class MagneticFields {
 		else if (_solenoid != null) {
 			_activeField = _solenoid;
 		}
+		refreshActiveFlags();
 
 	}
 
@@ -1151,6 +1181,7 @@ public class MagneticFields {
 		} 
 		else if (source == _zeroItem) {
 			_activeField = null;
+			refreshActiveFlags();
 		}
 		else if (source == _interpolateItem) {
 			MagneticField.setInterpolate(true);
@@ -1219,6 +1250,7 @@ public class MagneticFields {
 	 * Notify all listeners that a change has occurred in the magnetic fields
 	 */
 	protected void notifyListeners() {
+		refreshActiveFlags();
 
 		if (_listenerList == null) {
 			return;
@@ -1389,30 +1421,7 @@ public class MagneticFields {
 	 * @return <code>true</code> if we have a torus
 	 */
 	public boolean hasActiveTorus() {
-
-		if (_activeField != null) {
-			if (_activeField == _torus) {
-				return true;
-			} else if ((_activeField == _compositeField) || (_activeField == _rotatedCompositeField)) {
-				CompositeField field = (CompositeField) _activeField;
-				int size = field.size();
-				if ((_torus != null) && (size > 0)
-						&& ((field.get(0) == _torus) || (field.get(size - 1) == _torus))) {
-					return true;
-				}
-				return field.hasTorus();
-			} else if (_activeField instanceof Torus) {
-				return true;
-			} else if (_activeField instanceof TorusProbe) {
-				return true;
-			} else if (_activeField instanceof CompositeProbe) {
-				return ((CompositeProbe) _activeField).hasTorus();
-			} else if (_activeField instanceof CompositeField) {
-				return ((CompositeField) _activeField).hasTorus();
-			}
-		}
-
-		return false;
+		return _hasActiveTorus;
 	}
 
 	/**
@@ -1421,29 +1430,7 @@ public class MagneticFields {
 	 * @return <code>true</code> if we have a solenoid
 	 */
 	public boolean hasActiveSolenoid() {
-		if (_activeField != null) {
-			if (_activeField == _solenoid) {
-				return true;
-			} else if ((_activeField == _compositeField) || (_activeField == _rotatedCompositeField)) {
-				CompositeField field = (CompositeField) _activeField;
-				int size = field.size();
-				if ((_solenoid != null) && (size > 0)
-						&& ((field.get(0) == _solenoid) || (field.get(size - 1) == _solenoid))) {
-					return true;
-				}
-				return field.hasSolenoid();
-			} else if (_activeField instanceof Solenoid) {
-				return true;
-			} else if (_activeField instanceof SolenoidProbe) {
-				return true;
-			} else if (_activeField instanceof CompositeProbe) {
-				return ((CompositeProbe) _activeField).hasSolenoid();
-			} else if (_activeField instanceof CompositeField) {
-				return ((CompositeField) _activeField).hasSolenoid();
-			}
-		}
-
-		return false;
+		return _hasActiveSolenoid;
 	}
 
 	/**

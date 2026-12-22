@@ -102,11 +102,19 @@ public class RotatedCompositeProbe extends CompositeProbe {
 		}
 
 		//get the field using the lab cordinates
-		for (IField probe : probes) {
-			probe.field(x, y, z, result);
-			bxl += result[0];
-			byl += result[1];
-			bzl += result[2];
+		if (_isStandardPair) {
+			_fastTorus.field(x, y, z, result);
+			_fastSolenoid.addField(x, y, z, result);
+			bxl = result[0];
+			byl = result[1];
+			bzl = result[2];
+		} else {
+			for (int i = 0, n = probes.size(); i < n; i++) {
+				probes.get(i).field(x, y, z, result);
+				bxl += result[0];
+				byl += result[1];
+				bzl += result[2];
+			}
 		}
 
 		//reverse transform the B components back to tilted

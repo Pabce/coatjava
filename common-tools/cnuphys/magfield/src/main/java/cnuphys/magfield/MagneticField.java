@@ -64,6 +64,8 @@ public abstract class MagneticField implements IMagField {
 
 	/** holds the field in a float buffer. */
 	protected FloatBuffer field;
+	/** Flat native-endian float array copy of field for zero-overhead & JNI access. */
+	protected float[] fieldArray;
 
 	/** high word of unix creation time */
 	protected int highTime;
@@ -155,6 +157,10 @@ public abstract class MagneticField implements IMagField {
 	@Override
 	public double getScaleFactor() {
 		return _scaleFactor;
+	}
+
+	public final float[] getFieldArray() {
+		return fieldArray;
 	}
 
 	/**
@@ -494,6 +500,8 @@ public abstract class MagneticField implements IMagField {
 			// field = byteBuffer.asFloatBuffer().asReadOnlyBuffer();
 			ByteBuffer byteBuffer = ByteBuffer.wrap(bytes);
 			field = byteBuffer.asFloatBuffer();
+			fieldArray = new float[3 * numFieldPoints];
+			field.duplicate().get(fieldArray);
 
 			computeMaxField();
 
@@ -540,18 +548,12 @@ public abstract class MagneticField implements IMagField {
 	@Override
 	public final float getB1(int index) {
 		int i = 3 * index;
-
-		try {
-			if (i >= field.limit()) {
-				return 0f;
-			}
-			float val = field.get(i);
-			return val;
-		} catch (IndexOutOfBoundsException e) {
-			LOGGER.log(Level.SEVERE, "error in mag field index1 = " + index);
-			e.printStackTrace();
-			return 0;
+		float[] fa = fieldArray;
+		if (fa != null) {
+			return (i >= 0 && i < fa.length) ? fa[i] : 0f;
 		}
+		if (i < 0 || i >= field.limit()) return 0f;
+		return field.get(i);
 	}
 
 	/**
@@ -563,11 +565,12 @@ public abstract class MagneticField implements IMagField {
 	@Override
 	public final float getB2(int index) {
 		int i = 1 + 3 * index;
-		if (i >= field.limit()) {
-			return 0f;
+		float[] fa = fieldArray;
+		if (fa != null) {
+			return (i >= 0 && i < fa.length) ? fa[i] : 0f;
 		}
-		float val = field.get(i);
-		return val;
+		if (i < 0 || i >= field.limit()) return 0f;
+		return field.get(i);
 	}
 
 	/**
@@ -579,11 +582,12 @@ public abstract class MagneticField implements IMagField {
 	@Override
 	public final float getB3(int index) {
 		int i = 2 + 3 * index;
-		if (i >= field.limit()) {
-			return 0f;
+		float[] fa = fieldArray;
+		if (fa != null) {
+			return (i >= 0 && i < fa.length) ? fa[i] : 0f;
 		}
-		float val = field.get(i);
-		return val;
+		if (i < 0 || i >= field.limit()) return 0f;
+		return field.get(i);
 	}
 
 	/**

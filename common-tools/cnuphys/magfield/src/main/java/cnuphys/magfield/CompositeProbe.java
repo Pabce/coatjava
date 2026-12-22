@@ -5,6 +5,9 @@ import java.util.ArrayList;
 public class CompositeProbe extends FieldProbe {
 
 	protected ArrayList<FieldProbe> probes = new ArrayList<FieldProbe>();
+	protected TorusProbe _fastTorus;
+	protected StandardSolenoidProbe _fastSolenoid;
+	protected boolean _isStandardPair;
 
 	/**
 	 * Create a composite probe from a composite field.
@@ -15,6 +18,19 @@ public class CompositeProbe extends FieldProbe {
 		super(field);
 		for (IMagField f : field) {
 			probes.add(FieldProbe.factory(f));
+		}
+		if (probes.size() == 2) {
+			FieldProbe p0 = probes.get(0);
+			FieldProbe p1 = probes.get(1);
+			if (p0 instanceof TorusProbe && p1 instanceof StandardSolenoidProbe) {
+				_fastTorus = (TorusProbe) p0;
+				_fastSolenoid = (StandardSolenoidProbe) p1;
+				_isStandardPair = true;
+			} else if (p1 instanceof TorusProbe && p0 instanceof StandardSolenoidProbe) {
+				_fastTorus = (TorusProbe) p1;
+				_fastSolenoid = (StandardSolenoidProbe) p0;
+				_isStandardPair = true;
+			}
 		}
 
 	}
@@ -56,13 +72,17 @@ public class CompositeProbe extends FieldProbe {
 
 	@Override
 	public void field(float x, float y, float z, float result[]) {
-
+		if (_isStandardPair) {
+			_fastTorus.field(x, y, z, result);
+			_fastSolenoid.addField(x, y, z, result);
+			return;
+		}
 		float bx = 0;
 		float by = 0;
 		float bz = 0;
 
-		for (IField probe : probes) {
-			probe.field(x, y, z, result);
+		for (int i = 0, n = probes.size(); i < n; i++) {
+			probes.get(i).field(x, y, z, result);
 			bx += result[0];
 			by += result[1];
 			bz += result[2];
