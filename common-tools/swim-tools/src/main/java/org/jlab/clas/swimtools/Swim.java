@@ -5,6 +5,8 @@
  */
 package org.jlab.clas.swimtools;
 
+import org.jlab.clas.reco.WarpNative;
+
 import cnuphys.adaptiveSwim.AdaptiveSwimException;
 import cnuphys.rk4.IStopper;
 import cnuphys.rk4.RungeKuttaException;
@@ -35,6 +37,17 @@ public class Swim {
     private double _phi;
     private double _theta;
     private double _pTot;
+    private double _tx0, _ty0, _tz0;
+    private boolean _anglesValid = true;
+    private void ensureAngles() {
+        if (!_anglesValid) {
+            _phi = Math.toDegrees(FastMath.atan2(_ty0, _tx0));
+            double cz = _tz0;
+            if (cz > 1.0) cz = 1.0; else if (cz < -1.0) cz = -1.0;
+            _theta = Math.toDegrees(Math.acos(cz));
+            _anglesValid = true;
+        }
+    }
     private final double _rMax = 5 + 3; // increase to allow swimming to outer
     // detectors
     private double _maxPathLength = 9;
@@ -79,13 +92,13 @@ public class Swim {
         _y0 = y0 / 100;
         _z0 = z0 / 100;
         this.checkR(_x0, _y0, _z0);
-        double pz = direction * p / Math.sqrt(thx * thx + thy * thy + 1);
-        double px = thx * pz;
-        double py = thy * pz;
-        _phi = Math.toDegrees(FastMath.atan2(py, px));
-        _pTot = Math.sqrt(px * px + py * py + pz * pz);
-        _theta = Math.toDegrees(Math.acos(pz / _pTot));
-
+        double invNorm = 1.0 / Math.sqrt(thx * thx + thy * thy + 1.0);
+        double dirSgn = ((direction >= 0) ? 1.0 : -1.0) * ((p >= 0.0) ? 1.0 : -1.0);
+        _tz0 = dirSgn * invNorm;
+        _tx0 = thx * _tz0;
+        _ty0 = thy * _tz0;
+        _pTot = Math.abs(p);
+        _anglesValid = false;
         _charge = direction * charge;
     }
 
@@ -110,13 +123,13 @@ public class Swim {
         _y0 = y0 / 100;
         _z0 = z0 / 100;
         this.checkR(_x0, _y0, _z0);
-        double pz = p / Math.sqrt(thx * thx + thy * thy + 1);
-        double px = thx * pz;
-        double py = thy * pz;
-        _phi = Math.toDegrees(FastMath.atan2(py, px));
-        _pTot = Math.sqrt(px * px + py * py + pz * pz);
-        _theta = Math.toDegrees(Math.acos(pz / _pTot));
-
+        double invNorm = 1.0 / Math.sqrt(thx * thx + thy * thy + 1.0);
+        double pSgn = (p >= 0.0) ? 1.0 : -1.0;
+        _tz0 = pSgn * invNorm;
+        _tx0 = thx * _tz0;
+        _ty0 = thy * _tz0;
+        _pTot = Math.abs(p);
+        _anglesValid = false;
         _charge = charge;
 
     }
@@ -137,10 +150,16 @@ public class Swim {
         _y0 = y0 / 100;
         _z0 = z0 / 100;
          this.checkR(_x0, _y0, _z0);
-        _phi = Math.toDegrees(FastMath.atan2(py, px));
         _pTot = Math.sqrt(px * px + py * py + pz * pz);
-        _theta = Math.toDegrees(Math.acos(pz / _pTot));
-
+        if (_pTot > 0.0) {
+            double invP = 1.0 / _pTot;
+            _tx0 = px * invP;
+            _ty0 = py * invP;
+            _tz0 = pz * invP;
+        } else {
+            _tx0 = 0.0; _ty0 = 0.0; _tz0 = 1.0;
+        }
+        _anglesValid = false;
         _charge = charge;
 
     }
@@ -168,6 +187,13 @@ public class Swim {
         _y0 = ycm / 100;
         _z0 = zcm / 100;
         this.checkR(_x0, _y0, _z0);
+        double tr = Math.toRadians(thetaDeg);
+        double pr = Math.toRadians(phiDeg);
+        double st = Math.sin(tr);
+        _tx0 = st * Math.cos(pr);
+        _ty0 = st * Math.sin(pr);
+        _tz0 = Math.cos(tr);
+        _anglesValid = true;
     }
 
     /**
@@ -197,9 +223,27 @@ public class Swim {
         _y0 = ycm / 100;
         _z0 = zcm / 100;
         this.checkR(_x0, _y0, _z0);
+        double tr = Math.toRadians(thetaDeg);
+        double pr = Math.toRadians(phiDeg);
+        double st = Math.sin(tr);
+        _tx0 = st * Math.cos(pr);
+        _ty0 = st * Math.sin(pr);
+        _tz0 = Math.cos(tr);
+        _anglesValid = true;
     }
 
     public double[] SwimToPlaneTiltSecSys(int sector, double z_cm) {
+        if (_pTot < MINTRKMOM || this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] out = new double[8];
+            int rc = WarpNative.nativeSwimSurface(
+                    WarpNative.SWIM_MODE_PLANE, sector, _charge, _pTot,
+                    _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                    0.0, 0.0, 1.0, z_cm * 0.01, 0.0, 0.0, 0.0,
+                    accuracy, _maxPathLength, stepSize, 1, 0, out);
+            if (rc >= 0) return out;
+        }
+        ensureAngles();
         double z = z_cm / 100; // the magfield method uses meters
         double[] value = new double[8];
 
@@ -285,6 +329,17 @@ public class Swim {
      * @return state  x,y,z,px,py,pz, pathlength, iBdl at the plane surface
      */
     public double[] SwimToPlaneLab(double z_cm) {
+        if (_pTot < MINTRKMOM || this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] out = new double[8];
+            int rc = WarpNative.nativeSwimSurface(
+                    WarpNative.SWIM_MODE_PLANE, 0, _charge, _pTot,
+                    _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                    0.0, 0.0, 1.0, z_cm * 0.01, 0.0, 0.0, 0.0,
+                    accuracy, _maxPathLength, stepSize, 1, 0, out);
+            if (rc >= 0) return out;
+        }
+        ensureAngles();
         double z = z_cm / 100; // the magfield method uses meters
         double[] value = new double[8];
 
@@ -448,6 +503,17 @@ public class Swim {
      * @return state  x,y,z,px,py,pz, pathlength, iBdl at the surface 
      */
     public double[] SwimToCylinder(double Rad) {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] out = new double[8];
+            int rc = WarpNative.nativeSwimSurface(
+                    WarpNative.SWIM_MODE_CYL_OUT, 0, _charge, _pTot,
+                    _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 1.0, Rad * 0.01,
+                    accuracy, _maxPathLength, stepSize, 1, 0, out);
+            if (rc >= 0) return out;
+        }
+        ensureAngles();
         
         double[] value = new double[8];
         if(this.SwimUnPhys)
@@ -493,6 +559,17 @@ public class Swim {
      * @return state  x,y,z,px,py,pz, pathlength, iBdl at the surface 
      */
     public double[] SwimRho(double radius, double accuracy)  {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] out = new double[8];
+            int rc = WarpNative.nativeSwimSurface(
+                    WarpNative.SWIM_MODE_GENCYL, 0, _charge, _pTot,
+                    _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 1.0, radius * 0.01,
+                    accuracy * 0.01, _rMax, stepSize, 0, 1, out);
+            return (rc == 0) ? out : null;
+        }
+        ensureAngles();
 
         double[] value = null;
 
@@ -546,6 +623,23 @@ public class Swim {
      * @return swam trajectory to the cylinder
      */
     public double[] SwimGenCylinder(Point3D axisPoint1, Point3D axisPoint2, double radius, double accuracy)  {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double p1x = axisPoint1.x() * 0.01, p1y = axisPoint1.y() * 0.01, p1z = axisPoint1.z() * 0.01;
+            double ax = axisPoint2.x() * 0.01 - p1x, ay = axisPoint2.y() * 0.01 - p1y, az = axisPoint2.z() * 0.01 - p1z;
+            double alen = Math.sqrt(ax * ax + ay * ay + az * az);
+            if (alen > 1e-12) {
+                double invA = 1.0 / alen;
+                double[] out = new double[8];
+                int rc = WarpNative.nativeSwimSurface(
+                        WarpNative.SWIM_MODE_GENCYL, 0, _charge, _pTot,
+                        _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                        p1x, p1y, p1z, ax * invA, ay * invA, az * invA, radius * 0.01,
+                        accuracy * 0.01, _rMax, stepSize, 0, 1, out);
+                return (rc == 0) ? out : null;
+            }
+        }
+        ensureAngles();
 
         double[] value = null;
         double[] p1 = new double[3];
@@ -590,6 +684,24 @@ public class Swim {
     }
 
     public double[] SwimPlane(Vector3D n, Point3D p, double accuracy)  {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double nx = n.x(), ny = n.y(), nz = n.z();
+            double nlen = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (nlen > 1e-12) {
+                double invN = 1.0 / nlen;
+                nx *= invN; ny *= invN; nz *= invN;
+                double d = (nx * p.x() + ny * p.y() + nz * p.z()) * 0.01;
+                double[] out = new double[8];
+                int rc = WarpNative.nativeSwimSurface(
+                        WarpNative.SWIM_MODE_PLANE, 0, _charge, _pTot,
+                        _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                        nx, ny, nz, d, 0.0, 0.0, 0.0,
+                        accuracy * 0.01, _rMax, stepSize, 0, 0, out);
+                return (rc >= 0) ? out : null;
+            }
+        }
+        ensureAngles();
 
         double[] value = null;
         
@@ -682,6 +794,17 @@ public class Swim {
      * @return state  x,y,z,px,py,pz, pathlength, iBdl at the surface 
      */
     public double[] SwimToSphere(double Rad) {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] out = new double[8];
+            int rc = WarpNative.nativeSwimSurface(
+                    WarpNative.SWIM_MODE_SPHERE, 0, _charge, _pTot,
+                    _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Rad * 0.01,
+                    accuracy, _maxPathLength, stepSize, 1, 0, out);
+            if (rc >= 0) return out;
+        }
+        ensureAngles();
 
         double[] value = new double[8];
         // using adaptive stepsize
@@ -774,6 +897,24 @@ public class Swim {
      * @return return state  x,y,z,px,py,pz, pathlength, iBdl at the plane surface in the lab frame
      */
     public double[] SwimToPlaneBoundary(double d_cm, Vector3D n, int dir) {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double nx = n.x(), ny = n.y(), nz = n.z();
+            double nlen = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (nlen > 1e-12) {
+                double invN = 1.0 / nlen;
+                nx *= invN; ny *= invN; nz *= invN;
+                double d = (d_cm * 0.01) * invN;
+                double[] out = new double[8];
+                int rc = WarpNative.nativeSwimSurface(
+                        WarpNative.SWIM_MODE_PLANE, 0, _charge, _pTot,
+                        _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                        nx, ny, nz, d, 0.0, 0.0, 0.0,
+                        accuracy, _maxPathLength, stepSize, 1, 0, out);
+                if (rc >= 0) return out;
+            }
+        }
+        ensureAngles();
 
         double[] value = new double[8];
         if(this.SwimUnPhys)
@@ -870,6 +1011,17 @@ public class Swim {
     }
     
     public double[] SwimToBeamLine(double xB, double yB) {
+        if (this.SwimUnPhys) return null;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] out = new double[8];
+            int rc = WarpNative.nativeSwimSurface(
+                    WarpNative.SWIM_MODE_BEAMLINE, 0, _charge, _pTot,
+                    _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                    xB * 0.01, yB * 0.01, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    accuracy, _maxPathLength, stepSize, 1, 0, out);
+            if (rc >= 0) return out;
+        }
+        ensureAngles();
 
         double[] value = new double[8];
         
@@ -946,6 +1098,7 @@ public class Swim {
     
     
     public double[] AdaptiveSwimPlane(double px, double py, double pz, double nx, double ny, double nz, double accuracy)  {
+        ensureAngles();
 //        System.out.println("Don't use yet");
 
         double[] value = new double[8];
@@ -990,6 +1143,7 @@ public class Swim {
     
     
     public double[] AdaptiveSwimCylinder(double a1x, double a1y, double a1z, double a2x, double a2y, double a2z, double radius, double accuracy)  {
+        ensureAngles();
     //    System.out.println("Don't use yet");
         double[] value = new double[8];
         
@@ -1034,6 +1188,7 @@ public class Swim {
     }
 
     public double[] AdaptiveSwimRho(double radius, double accuracy)  {
+        ensureAngles();
         System.out.println("Don't use yet");
 
         double[] value = new double[8];

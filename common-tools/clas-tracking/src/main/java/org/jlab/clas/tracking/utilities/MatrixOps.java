@@ -136,6 +136,9 @@ public class MatrixOps {
         return result;
     }
     public double[][] MatrixInversion(double[][] C){
+        if (C != null && C.length > 0 && C[0].length == C.length) {
+            return invertSquareFast(C, C.length);
+        }
         double[][] result = null;
         
         if(this.libr == Libr.JAMA) 
@@ -232,5 +235,41 @@ public class MatrixOps {
             System.out.print("\n");
         }
         System.out.println();
+    }
+
+    private static double[][] invertSquareFast(double[][] src, int n) {
+        double[][] aug = new double[n][2 * n];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(src[i], 0, aug[i], 0, n);
+            aug[i][n + i] = 1.0;
+        }
+        for (int col = 0; col < n; col++) {
+            int pivot = col;
+            double maxAbs = Math.abs(aug[col][col]);
+            for (int r = col + 1; r < n; r++) {
+                double v = Math.abs(aug[r][col]);
+                if (v > maxAbs) { maxAbs = v; pivot = r; }
+            }
+            if (maxAbs < 1e-30 || !Double.isFinite(maxAbs)) return null;
+            if (pivot != col) {
+                double[] tmp = aug[col]; aug[col] = aug[pivot]; aug[pivot] = tmp;
+            }
+            double[] prow = aug[col];
+            double invP = 1.0 / prow[col];
+            for (int j = col; j < 2 * n; j++) prow[j] *= invP;
+            for (int r = 0; r < n; r++) {
+                if (r == col) continue;
+                double[] row = aug[r];
+                double f = row[col];
+                if (f != 0.0) {
+                    for (int j = col; j < 2 * n; j++) row[j] -= f * prow[j];
+                }
+            }
+        }
+        double[][] inv = new double[n][n];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(aug[i], n, inv[i], 0, n);
+        }
+        return inv;
     }
 }

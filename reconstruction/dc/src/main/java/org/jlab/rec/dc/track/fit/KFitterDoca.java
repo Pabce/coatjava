@@ -4,7 +4,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.logging.Logger;
 
+import org.jlab.clas.reco.WarpNative;
 import org.jlab.clas.swimtools.Swim;
+import org.jlab.geom.prim.Line3D;
+import org.jlab.geom.prim.Point3D;
+import org.jlab.geom.prim.Vector3D;
+import org.jlab.rec.dc.Constants;
 import org.jlab.detector.geant4.v2.DCGeant4Factory;
 import org.jlab.rec.dc.track.Track;
 import org.jlab.rec.dc.track.fit.StateVecsDoca.CovMat;
@@ -83,6 +88,14 @@ public class KFitterDoca {
         double initChi2 = Double.POSITIVE_INFINITY;
         this.NDF = mv.ndf;
         int svzLength = sv.Z.length;
+
+        if (!WarpNative.DC_DISABLED && !this.setFitFailed && svzLength > 0 && svzLength <= 64
+                && sv.trackTraj.get(0) != null && sv.trackCov.get(0) != null
+                && WarpNative.ensureMagFieldsSynced()) {
+            if (runFitterNative(sector, svzLength)) {
+                return;
+            }
+        }
 
         if(TBT==true) {
             this.chi2kf = 0;
@@ -344,8 +357,141 @@ public class KFitterDoca {
     }
 
     public Matrix propagateToVtx(int sector, double Zf) {
-        return sv.transport(sector, 0, Zf, sv.trackTraj.get(0), sv.trackCov.get(0));
-        
+        StateVec s0 = sv.trackTraj.get(0);
+        CovMat c0 = sv.trackCov.get(0);
+        if (!WarpNative.DC_DISABLED && s0 != null && c0 != null && WarpNative.ensureMagFieldsSynced()) {
+            double[] st = new double[]{s0.x, s0.y, s0.z, s0.tx, s0.ty, s0.Q, s0.B, 0.0};
+            double[] cv = new double[25];
+            for (int r = 0; r < 5; r++) {
+                for (int c = 0; c < 5; c++) {
+                    cv[r * 5 + c] = c0.covMat.get(r, c);
+                }
+            }
+            WarpNative.nativePropagateToVtx(sector, Zf, sv.beta, WarpNative.DC_STEP_SIZE,
+                    Constants.getInstance().Z, st, cv);
+            Matrix m = new Matrix();
+            m.set(cv);
+            return m;
+        }
+        return sv.transport(sector, 0, Zf, s0, c0);
+    }
+
+
+
+    private boolean runFitterNative(int sector, int nMeas) {
+        double[] measData = new double[nMeas * 14];
+        for (int k = 0; k < nMeas; k++) {
+            MeasVecsDoca.MeasVec m = mv.measurements.get(k);
+            int base = k * 14;
+            Line3D wl0 = m.wireLine[0];
+            Vector3D d0 = wl0.direction().asUnit();
+            if (Math.abs(d0.z()) > 1e-5 || Math.abs(wl0.origin().z() - m.z) > 1e-3) {
+                return false; // non-planar wire: use Java fallback
+            }
+            double u0x = d0.x(), u0y = d0.y();
+            double s0y = (u0y >= 0.0) ? 1.0 : -1.0;
+            measData[base + 0] = m.doca[0];
+            measData[base + 1] = m.unc[0];
+            measData[base + 2] = -Math.abs(u0y);
+            measData[base + 3] = s0y * u0x;
+            measData[base + 4] = wl0.origin().x();
+            measData[base + 5] = wl0.origin().y();
+
+            boolean hasDouble = (m.doca[1] != -99 && m.wireLine[1] != null);
+            if (hasDouble) {
+                Line3D wl1 = m.wireLine[1];
+                Vector3D d1 = wl1.direction().asUnit();
+                if (Math.abs(d1.z()) > 1e-5 || Math.abs(wl1.origin().z() - m.z) > 1e-3) {
+                    return false;
+                }
+                double u1x = d1.x(), u1y = d1.y();
+                double s1y = (u1y >= 0.0) ? 1.0 : -1.0;
+                measData[base + 6]  = m.doca[1];
+                measData[base + 7]  = m.unc[1];
+                measData[base + 8]  = -Math.abs(u1y);
+                measData[base + 9]  = s1y * u1x;
+                measData[base + 10] = wl1.origin().x();
+                measData[base + 11] = wl1.origin().y();
+            }
+            measData[base + 12] = m.reject ? 1.0 : 0.0;
+            measData[base + 13] = hasDouble ? 1.0 : 0.0;
+        }
+
+        StateVec s0 = sv.trackTraj.get(0);
+        CovMat c0 = sv.trackCov.get(0);
+        double[] initState = new double[]{s0.x, s0.y, s0.z, s0.tx, s0.ty, s0.Q, s0.B, s0.deltaPath};
+        double[] initCov = new double[25];
+        for (int r = 0; r < 5; r++) {
+            for (int c = 0; c < 5; c++) {
+                initCov[r * 5 + c] = c0.covMat.get(r, c);
+            }
+        }
+
+        double[] outFinalState = new double[10];
+        double[] outFinalCov = new double[25];
+        double[] outTraj = new double[nMeas * 9];
+        double[] outH1 = new double[nMeas];
+        double[] outState0 = new double[8];
+        double[] outCov0 = new double[25];
+
+        WarpNative.nativeRunDcKalman(
+                sector, nMeas, this.totNumIter, this.TBT ? 1 : 0, this.filterOn ? 1 : 0,
+                this.KFScale, sv.beta, WarpNative.DC_STEP_SIZE, WarpNative.DC_DIRECT_BWD ? 1 : 0,
+                Constants.getInstance().Z,
+                initState, initCov,
+                sv.Z, measData,
+                outFinalState, outFinalCov,
+                outTraj, outH1,
+                outState0, outCov0);
+
+        StateVec fsv = sv.new StateVec(nMeas - 1);
+        fsv.x = outFinalState[0];
+        fsv.y = outFinalState[1];
+        fsv.z = outFinalState[2];
+        fsv.tx = outFinalState[3];
+        fsv.ty = outFinalState[4];
+        fsv.Q = outFinalState[5];
+        fsv.B = outFinalState[6];
+        this.finalStateVec = fsv;
+
+        CovMat fcm = sv.new CovMat(nMeas - 1);
+        fcm.covMat.set(outFinalCov);
+        this.finalCovMat = fcm;
+
+        this.chi2 = outFinalState[7];
+        this.setFitFailed = (outFinalState[8] > 0.5);
+        this.interNum = (int) outFinalState[9];
+
+        // Populate state 0 / cov 0 for propagateToVtx
+        StateVec st0 = sv.new StateVec(0);
+        st0.x = outState0[0]; st0.y = outState0[1]; st0.z = outState0[2];
+        st0.tx = outState0[3]; st0.ty = outState0[4]; st0.Q = outState0[5];
+        st0.B = outState0[6]; st0.deltaPath = outState0[7];
+        sv.trackTraj.put(0, st0);
+        CovMat cm0 = sv.new CovMat(0);
+        cm0.covMat.set(outCov0);
+        sv.trackCov.put(0, cm0);
+
+        // Populate kfStateVecsAlongTrajectory (exact match to calcFinalChisq)
+        kfStateVecsAlongTrajectory = new ArrayList<>(nMeas + 4);
+        for (int k = 0; k < nMeas; k++) {
+            int b = k * 9;
+            MeasVecsDoca.MeasVec m = mv.measurements.get(k);
+            org.jlab.rec.dc.trajectory.StateVec svc =
+                    new org.jlab.rec.dc.trajectory.StateVec(outTraj[b], outTraj[b + 1], outTraj[b + 3], outTraj[b + 4]);
+            svc.setZ(outTraj[b + 2]);
+            svc.setB(outTraj[b + 6]);
+            svc.setPathLength(outTraj[b + 7]);
+            svc.setProjector(m.wireLine[0].origin().x());
+            svc.setProjectorDoca(outTraj[b + 8]);
+            kfStateVecsAlongTrajectory.add(svc);
+            if (m.doca[1] != -99 && m.wireLine[1] != null) {
+                svc.setProjector(m.wireLine[1].origin().x());
+                svc.setProjectorDoca(outH1[k]);
+                kfStateVecsAlongTrajectory.add(svc);
+            }
+        }
+        return true;
     }
     private void calcFinalChisq(int sector) {
         int k = sv.Z.length - 1;

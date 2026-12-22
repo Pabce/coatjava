@@ -2,6 +2,7 @@ package org.jlab.rec.dc.track.fit;
 
 import java.util.ArrayList;
 import org.jlab.jnp.matrix.*;
+import org.jlab.clas.reco.WarpNative;
 import org.jlab.clas.swimtools.Swim;
 
 /**
@@ -17,6 +18,13 @@ public class RungeKuttaDoca {
 
     /** Swim to Z position without updating the covariance matrix. */
     public void SwimToZ(int sector, StateVecsDoca.StateVec vec, Swim swim, double z0, float[] bf) {
+        if (!WarpNative.DC_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double[] st = new double[]{vec.x, vec.y, vec.z, vec.tx, vec.ty, vec.Q, vec.B, vec.deltaPath};
+            WarpNative.nativeSwimToZ(sector, z0, WarpNative.DC_STEP_SIZE, st);
+            vec.x = st[0]; vec.y = st[1]; vec.z = st[2]; vec.tx = st[3]; vec.ty = st[4];
+            vec.Q = st[5]; vec.B = st[6]; vec.deltaPath = st[7];
+            return;
+        }
         double stepSize = 1.0;
         swim.Bfield(sector, vec.x, vec.y, vec.z, bf);
 

@@ -317,7 +317,7 @@ public class StateVecsDoca {
     }
 
 
-    private double beta = 1.0;
+    double beta = 1.0;
     public void setMass(int hypo, double mass) {
 
         switch (hypo) {
