@@ -86,16 +86,46 @@ __global__ void k_dc_segments_and_combos(
                 w = w_start + 5;
             }
 
-            // Build segment: pick hit closest to local linear trajectory (prefer earliest TDC per layer)
+            // Build segment: fit local linear wire trajectory w(ly) from clean layers first, then pick closest hit!
+            float l_sum_l = 0.f, l_sum_w = 0.f, l_sum_ll = 0.f, l_sum_lw = 0.f;
+            int n_clean = 0;
+            for (int ly = 0; ly < 6; ++ly) {
+                int cnt_ly = 0, only_w = -1;
+                for (int cw = w_start; cw < w_end; ++cw) {
+                    if (sm_tdc[sl * 6 + ly][cw] < 30000) { ++cnt_ly; only_w = cw; }
+                }
+                if (cnt_ly == 1) {
+                    float fl = (float)ly, fw = (float)only_w;
+                    l_sum_l += fl; l_sum_w += fw; l_sum_ll += fl * fl; l_sum_lw += fl * fw;
+                    ++n_clean;
+                }
+            }
+            float w_a = 0.5f * (float)(w_start + w_end - 1), w_b = 0.f;
+            if (n_clean >= 2) {
+                float d = (float)n_clean * l_sum_ll - l_sum_l * l_sum_l;
+                if (fabsf(d) > 1e-4f) {
+                    w_b = ((float)n_clean * l_sum_lw - l_sum_l * l_sum_w) / d;
+                    w_a = (l_sum_w - w_b * l_sum_l) / (float)n_clean;
+                } else {
+                    w_a = l_sum_w / (float)n_clean;
+                }
+            } else if (n_clean == 1) {
+                w_a = l_sum_w;
+            }
             DCSegment seg{};
             float sum_w = 0.f, sum_z = 0.f, sum_x = 0.f, sum_y = 0.f, sum_zz = 0.f, sum_zx = 0.f;
             int nh = 0;
             for (int ly = 0; ly < 6; ++ly) {
+                float w_pred = w_a + w_b * (float)ly;
                 int best_w = -1;
+                float best_sc = 1e9f;
                 int16_t best_t = 30000;
                 for (int cw = w_start; cw < w_end; ++cw) {
                     int16_t t = sm_tdc[sl * 6 + ly][cw];
-                    if (t < best_t) { best_t = t; best_w = cw; }
+                    if (t >= 30000) continue;
+                    // Strongly prefer wire closest to local line (1 wire offset >> 100 ns TDC tie-break!)
+                    float sc = fabsf((float)cw - w_pred) + 0.0005f * fmaxf(0.f, (float)t);
+                    if (sc < best_sc) { best_sc = sc; best_w = cw; best_t = t; }
                 }
                 if (best_w >= 0) {
                     seg.wires[ly] = (int16_t)(best_w + 1);
@@ -154,7 +184,7 @@ __global__ void k_dc_segments_and_combos(
                 if (i0 >= 0 && i1 >= 0) {
                     float w0 = segs_out[base_seg + (2*r)*MAX_SEG_PER_SL + i0].avg_wire_norm;
                     float w1 = segs_out[base_seg + (2*r+1)*MAX_SEG_PER_SL + i1].avg_wire_norm;
-                    if (fabsf(w0 - w1) > 0.20f) return;
+                    if (fabsf(w0 - w1) > 0.22f) return;
                 }
             }
             int cid = atomicAdd(ncombos_global, 1);
@@ -172,28 +202,50 @@ __global__ void k_dc_segments_and_combos(
         };
 
         int lim[6];
-        for (int sl = 0; sl < 6; ++sl) lim[sl] = (ns[sl] > 0) ? min(ns[sl], 5) : 1;
+        for (int sl = 0; sl < 6; ++sl) lim[sl] = (ns[sl] > 0) ? min(ns[sl], 10) : 1;
 
         if (n_present == 6) {
-            for (int a=0; a<lim[0]; ++a)
-            for (int b=0; b<lim[1]; ++b)
-            for (int c=0; c<lim[2]; ++c)
-            for (int d=0; d<lim[3]; ++d)
-            for (int e=0; e<lim[4]; ++e)
-            for (int f=0; f<lim[5]; ++f) {
-                int8_t idx[6] = {(int8_t)a,(int8_t)b,(int8_t)c,(int8_t)d,(int8_t)e,(int8_t)f};
-                emit_combo(idx, -1);
+            for (int a=0; a<lim[0] && emitted < MAX_COMBO_PER_SEC; ++a) {
+                float wa = segs_out[base_seg + 0*MAX_SEG_PER_SL + a].avg_wire_norm;
+                for (int b=0; b<lim[1] && emitted < MAX_COMBO_PER_SEC; ++b) {
+                    if (fabsf(wa - segs_out[base_seg + 1*MAX_SEG_PER_SL + b].avg_wire_norm) > 0.22f) continue;
+                    for (int c=0; c<lim[2] && emitted < MAX_COMBO_PER_SEC; ++c) {
+                        float wc = segs_out[base_seg + 2*MAX_SEG_PER_SL + c].avg_wire_norm;
+                        for (int d=0; d<lim[3] && emitted < MAX_COMBO_PER_SEC; ++d) {
+                            if (fabsf(wc - segs_out[base_seg + 3*MAX_SEG_PER_SL + d].avg_wire_norm) > 0.22f) continue;
+                            for (int e=0; e<lim[4] && emitted < MAX_COMBO_PER_SEC; ++e) {
+                                float we = segs_out[base_seg + 4*MAX_SEG_PER_SL + e].avg_wire_norm;
+                                for (int f=0; f<lim[5] && emitted < MAX_COMBO_PER_SEC; ++f) {
+                                    if (fabsf(we - segs_out[base_seg + 5*MAX_SEG_PER_SL + f].avg_wire_norm) > 0.22f) continue;
+                                    int8_t idx[6] = {(int8_t)a,(int8_t)b,(int8_t)c,(int8_t)d,(int8_t)e,(int8_t)f};
+                                    emit_combo(idx, -1);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else if (n_present == 5) {
-            for (int a=0; a<lim[0]; ++a)
-            for (int b=0; b<lim[1]; ++b)
-            for (int c=0; c<lim[2]; ++c)
-            for (int d=0; d<lim[3]; ++d)
-            for (int e=0; e<lim[4]; ++e)
-            for (int f=0; f<lim[5]; ++f) {
-                int8_t idx[6] = {(int8_t)a,(int8_t)b,(int8_t)c,(int8_t)d,(int8_t)e,(int8_t)f};
-                idx[miss_sl] = -1;
-                emit_combo(idx, (int8_t)miss_sl);
+            for (int a=0; a<lim[0] && emitted < MAX_COMBO_PER_SEC; ++a) {
+                float wa = (miss_sl != 0) ? segs_out[base_seg + 0*MAX_SEG_PER_SL + a].avg_wire_norm : 0.f;
+                for (int b=0; b<lim[1] && emitted < MAX_COMBO_PER_SEC; ++b) {
+                    if (miss_sl != 0 && miss_sl != 1 && fabsf(wa - segs_out[base_seg + 1*MAX_SEG_PER_SL + b].avg_wire_norm) > 0.22f) continue;
+                    for (int c=0; c<lim[2] && emitted < MAX_COMBO_PER_SEC; ++c) {
+                        float wc = (miss_sl != 2) ? segs_out[base_seg + 2*MAX_SEG_PER_SL + c].avg_wire_norm : 0.f;
+                        for (int d=0; d<lim[3] && emitted < MAX_COMBO_PER_SEC; ++d) {
+                            if (miss_sl != 2 && miss_sl != 3 && fabsf(wc - segs_out[base_seg + 3*MAX_SEG_PER_SL + d].avg_wire_norm) > 0.22f) continue;
+                            for (int e=0; e<lim[4] && emitted < MAX_COMBO_PER_SEC; ++e) {
+                                float we = (miss_sl != 4) ? segs_out[base_seg + 4*MAX_SEG_PER_SL + e].avg_wire_norm : 0.f;
+                                for (int f=0; f<lim[5] && emitted < MAX_COMBO_PER_SEC; ++f) {
+                                    if (miss_sl != 4 && miss_sl != 5 && fabsf(we - segs_out[base_seg + 5*MAX_SEG_PER_SL + f].avg_wire_norm) > 0.22f) continue;
+                                    int8_t idx[6] = {(int8_t)a,(int8_t)b,(int8_t)c,(int8_t)d,(int8_t)e,(int8_t)f};
+                                    idx[miss_sl] = -1;
+                                    emit_combo(idx, (int8_t)miss_sl);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         sec_ncombos[sec_key] = emitted;
@@ -289,7 +341,7 @@ __global__ void k_dc_select_and_seed_hb(
             for (int sl = 0; sl < 6; ++sl) {
                 if (cm.seg_idx[sl] >= 0 && cm.seg_idx[sl] == o.seg_idx[sl]) ++shared;
             }
-            if (shared >= 2) return;
+            if (shared >= 3) return;
         }
     }
 
@@ -514,11 +566,11 @@ __global__ void k_dc_prep_tbt(
     in.tx = ho.tx0; in.ty = ho.ty0; in.Q = ho.Q0;
 
     for (int k = 0; k < 25; ++k) in.cov[k] = 0.0;
-    in.cov[0]  = fmax(ho.cov0[0] * 4.0, 0.25);
-    in.cov[6]  = fmax(ho.cov0[6] * 4.0, 1.0);
-    in.cov[12] = fmax(ho.cov0[12] * 4.0, 0.005);
-    in.cov[18] = fmax(ho.cov0[18] * 4.0, 0.02);
-    in.cov[24] = fmax(ho.cov0[24] * 4.0, 0.01 * ho.Q0 * ho.Q0);
+    in.cov[0]  = fmax(ho.cov0[0] * 10.0, 1.0);
+    in.cov[6]  = fmax(ho.cov0[6] * 10.0, 4.0);
+    in.cov[12] = fmax(ho.cov0[12] * 10.0, 0.01);
+    in.cov[18] = fmax(ho.cov0[18] * 10.0, 0.04);
+    in.cov[24] = fmax(ho.cov0[24] * 10.0, 0.05 * ho.Q0 * ho.Q0 + 0.01);
 
     // First compute unsigned drift distance d[k] via EXACT polyFcnMac + CorrectForB with exact T0(sec,sl)!
     float doca_mag[36];
@@ -540,8 +592,16 @@ __global__ void k_dc_prep_tbt(
         // Projected wire-plane perp coordinate along H0*x + H1*y - (H0*x0 + H1*y0)
         // Note: ho.traj_h0[k] = h_trk_wire = signed distance from wire to HB track!
         h_perp[k] = ho.traj_h0[k];
-        float sig = (sl < 2) ? 0.025f : ((sl < 4) ? 0.032f : 0.040f);
-        in.meas[k].unc0 = sig * sig;
+        float xh = d / fmaxf(cell_sz[sl], 0.5f);
+        float base_sig = (sl < 2) ? 0.022f : ((sl < 4) ? 0.026f : 0.030f);
+        float sig = base_sig * (1.0f + (xh < 0.15f ? 0.6f * (0.15f - xh) / 0.15f : 0.0f)
+                                     + (xh > 0.68f ? 4.0f * (xh - 0.68f) : 0.0f));
+        // Physically impossible HB wire offset (>1.35 cell widths) = delta-ray/wrong-wire hit -> zero weight!
+        if (fabsf(h_perp[k]) > 1.35f * cell_sz[sl]) {
+            in.meas[k].unc0 = 1e6f;
+        } else {
+            in.meas[k].unc0 = sig * sig;
+        }
     }
 
     // Exact per-superlayer 2^nh (<= 64) L/R ambiguity solver!
@@ -551,7 +611,7 @@ __global__ void k_dc_prep_tbt(
     for (int sl = 0; sl < 6; ++sl) {
         int ks[6]; int nk = 0;
         for (int k = 0; k < in.n_meas && nk < 6; ++k) {
-            if (fc.hit_sl[k] == sl) ks[nk++] = k;
+            if (fc.hit_sl[k] == sl && in.meas[k].unc0 < 1e4f) ks[nk++] = k;
         }
         if (nk == 0) continue;
         if (nk < 3) {
@@ -601,7 +661,8 @@ __global__ void k_dc_prep_tbt(
             float ba = bSy / (float)nk, bb = bSzy * invSzz;
             for (int j = 0; j < nk; ++j) {
                 float r = fabsf(bys[j] - (ba + bb * zs[j]));
-                if (r > 0.30f) in.meas[ks[j]].unc0 *= 9.0f; // only extreme delta-ray outliers
+                if (r > 0.40f) in.meas[ks[j]].unc0 = 1e6f; // mask extreme delta-ray/noise outliers cleanly
+                else if (r > 0.25f) in.meas[ks[j]].unc0 *= 9.0f;
             }
         }
     }
@@ -626,24 +687,21 @@ __device__ __forceinline__ void tilted_to_lab(
     lz = sz;
 }
 
-// Helper: exact distance inside DC sector trapezoid in tilted coords using actual wire endpoints!
-__device__ __forceinline__ float dc_tilted_edge(const CalibDev& cal, int sec0, int lay0, float txp, float typ) {
-    const DCWireGeom& w_lo = cal.dc_wires[(sec0 * 36 + lay0) * 112 + 0];
-    const DCWireGeom& w_hi = cal.dc_wires[(sec0 * 36 + lay0) * 112 + 111];
-    float x_lo = w_lo.xm, x_hi = w_hi.xm;
-    float f = (txp - x_lo) / fmaxf(x_hi - x_lo, 1.0f);
-    int wi = max(0, min(111, (int)rintf(f * 111.0f)));
-    const DCWireGeom& wg = cal.dc_wires[(sec0 * 36 + lay0) * 112 + wi];
-    // Wire midpoint is (xm, ym ~ 0), left endpoint is (x0, y0) -> half-y span = |ym - y0|!
-    float half_y = fabsf(wg.ym - wg.y0);
-    // 30-degree sector side walls: perpendicular distance = (half_y - |y|) * cos(30 deg)
-    float d_side = (half_y - fabsf(typ)) * 0.8660254f;
-    float d_bot  = txp - x_lo;
-    float d_top  = x_hi - txp;
-    float e_raw = fminf(d_side, fminf(d_bot, d_top));
-    // Account for physical frame offset between wire 1/112 endplate and COATJAVA DC Region polygon
-    float corr = (lay0 < 12) ? 2.4f : ((lay0 < 24) ? 3.5f : -2.5f);
-    return e_raw + corr;
+// Helper: exact COATJAVA DCGeant4Factory.getTrajectorySurface(sec, SL{1,3,6}, L6) Trap3D distanceFromEdge!
+__device__ __forceinline__ float dc_tilted_edge(int r, float txp, float typ) {
+    constexpr float TX_MIN[3] = { -84.931f, -131.086f, -194.576f };
+    constexpr float TX_MAX[3] = {  57.700f,   99.245f,  167.384f };
+    constexpr float Y_LO[3]   = {   7.967f,    8.487f,   16.492f };
+    constexpr float Y_HI[3]   = {  81.103f,  129.009f,  202.092f };
+    float span_x = TX_MAX[r] - TX_MIN[r];
+    float span_y = Y_HI[r] - Y_LO[r];
+    float frac = (txp - TX_MIN[r]) / span_x;
+    float y_wall = Y_LO[r] + frac * span_y;
+    float cos_wall = span_x * rsqrtf(span_x * span_x + span_y * span_y);
+    float d_side = (y_wall - fabsf(typ)) * cos_wall;
+    float d_bot  = txp - TX_MIN[r];
+    float d_top  = TX_MAX[r] - txp;
+    return fminf(d_side, fminf(d_bot, d_top));
 }
 
 // =========================================================================
@@ -661,7 +719,7 @@ __global__ void k_dc_swim_surfaces(
 
     const DCTrackOutput& to = tb_out[idx];
     FDTrackCand& fc = fd_trks[tb_map[idx]];
-    if (to.fit_failed || isnan(to.chi2) || to.ndf < 10 || (to.chi2 / (double)to.ndf) > 150.0 || fabs(to.Q0) < 0.04 || fabs(to.Q0) > 12.0) return;
+    if (to.fit_failed || isnan(to.chi2) || to.ndf < 10 || (to.chi2 / (double)to.ndf) > 1000.0 || fabs(to.Q0) < 0.04 || fabs(to.Q0) > 12.0) return;
 
     int sec = fc.sec;
     int sec0 = sec - 1;
@@ -764,7 +822,7 @@ __global__ void k_dc_swim_surfaces(
         fc.dc_x[r] = lx; fc.dc_y[r] = ly; fc.dc_z[r] = lz;
         fc.dc_cx[r] = lcx; fc.dc_cy[r] = lcy; fc.dc_cz[r] = lcz;
         fc.dc_path[r] = fc.path_vtx_dc1 + (to.traj_path[best_k] - dpath0) + dz / nt;
-        fc.dc_edge[r] = dc_tilted_edge(cal, sec0, lay0, txp, typ);
+        fc.dc_edge[r] = dc_tilted_edge(r, txp, typ);
     }
 
     // 4) Extrapolate straight from last DC layer to FTOF 1A/1B/2 & PCAL/ECIN/ECOUT!

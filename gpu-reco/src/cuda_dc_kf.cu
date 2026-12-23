@@ -260,7 +260,7 @@ __device__ __noinline__ void transport_z(
     }
 }
 
-template<typename Real>
+template<typename Real, int Mode>
 __device__ __noinline__ bool filter_single_hit(
     Real doca_meas, Real unc, Real x0, Real y0, Real ux, Real uy,
     bool has_double_hit, KFState<Real>& st, SymCov5<Real>& cov)
@@ -296,15 +296,21 @@ __device__ __noinline__ bool filter_single_hit(
     cov.c[13] -= invS * v3 * v4;
     cov.c[14] -= invS * v4 * v4;
 
-    Real signMeas, signH;
-    if (has_double_hit || !(fabs(doca_meas) < (Real)0.5 && !has_double_hit)) {
-        signMeas = (doca_meas > (Real)0) ? (Real)1 : ((doca_meas < (Real)0) ? (Real)-1 : (Real)0);
-        signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
+    Real innov;
+    if (Mode == 2) {
+        // Native TB pipeline solves exact per-SL 2^6 L/R signs beforehand; never flip |doca|<0.5!
+        innov = doca_meas - h;
     } else {
-        signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
-        signMeas = signH;
+        Real signMeas, signH;
+        if (has_double_hit || !(fabs(doca_meas) < (Real)0.5 && !has_double_hit)) {
+            signMeas = (doca_meas > (Real)0) ? (Real)1 : ((doca_meas < (Real)0) ? (Real)-1 : (Real)0);
+            signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
+        } else {
+            signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
+            signMeas = signH;
+        }
+        innov = signMeas * fabs(doca_meas) - signH * fabs(h);
     }
-    Real innov = signMeas * fabs(doca_meas) - signH * fabs(h);
     Real scale = innov * invS;
 
     st.x  += v0 * scale;
@@ -315,16 +321,16 @@ __device__ __noinline__ bool filter_single_hit(
     return true;
 }
 
-template<typename Real>
+template<typename Real, int Mode>
 __device__ __forceinline__ void filter_layer(const DCMeasLayer& m, KFState<Real>& st, SymCov5<Real>& cov, bool& failed) {
     if (isnan(st.x) || isnan(st.y) || isnan(st.tx) || isnan(st.ty) || isnan(st.Q)) {
         failed = true; return;
     }
     bool has2 = (m.doca1 > -98.0f);
-    if (!filter_single_hit((Real)m.doca0, (Real)m.unc0, (Real)m.x0_0, (Real)m.y0_0,
+    if (!filter_single_hit<Real, Mode>((Real)m.doca0, (Real)m.unc0, (Real)m.x0_0, (Real)m.y0_0,
                            (Real)m.ux0, (Real)m.uy0, has2, st, cov)) return;
     if (has2) {
-        filter_single_hit((Real)m.doca1, (Real)m.unc1, (Real)m.x0_1, (Real)m.y0_1,
+        filter_single_hit<Real, Mode>((Real)m.doca1, (Real)m.unc1, (Real)m.x0_1, (Real)m.y0_1,
                           (Real)m.ux1, (Real)m.uy1, true, st, cov);
     }
 }
@@ -416,6 +422,7 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
     bool has_final = false;
     Real init_chi2 = (Real)1e30;
 
+    SymCov5<Real> init_prior_cov = cov;
     if (is_tbt) {
         for (int k = 0; k < nM - 1; ++k) {
             transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[k + 1].z, beta, st, cov);
@@ -427,7 +434,8 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
                                                   st0_init, cov0_init, dummy_p, nullptr);
         init_last_st = st; init_last_cov = cov;
         final_st = st; final_cov = cov;
-        st = st0_init; cov = cov0_init;
+        st = st0_init;
+        cov = (Mode == 2) ? init_prior_cov : cov0_init;
         has_final = true;
         if (isnan(init_chi2)) { outputs[tid].fit_failed = 1; return; }
     }
@@ -439,25 +447,28 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
             if (Mode == 1) {
                 for (int k = nM - 1; k > 0; --k) {
                     transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[k - 1].z, beta, st, cov);
-                    filter_layer(trk.meas[k - 1], st, cov, failed);
+                    filter_layer<Real, Mode>(trk.meas[k - 1], st, cov, failed);
                 }
             } else {
                 for (int k = nM - 1; k > 0; --k) {
                     if (k >= 2) {
                         transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[k - 2].z, beta, st, cov);
-                        filter_layer(trk.meas[k - 2], st, cov, failed);
+                        filter_layer<Real, Mode>(trk.meas[k - 2], st, cov, failed);
                         transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[k - 1].z, beta, st, cov);
-                        filter_layer(trk.meas[k - 1], st, cov, failed);
+                        filter_layer<Real, Mode>(trk.meas[k - 1], st, cov, failed);
                     } else {
                         transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[0].z, beta, st, cov);
-                        filter_layer(trk.meas[0], st, cov, failed);
+                        filter_layer<Real, Mode>(trk.meas[0], st, cov, failed);
                     }
                 }
             }
         }
+        if (Mode == 2 && is_tbt && iter == 1) {
+            filter_layer<Real, Mode>(trk.meas[0], st, cov, failed);
+        }
         for (int k = 0; k < nM - 1; ++k) {
             transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[k + 1].z, beta, st, cov);
-            filter_layer(trk.meas[k + 1], st, cov, failed);
+            filter_layer<Real, Mode>(trk.meas[k + 1], st, cov, failed);
         }
 
         if (iter > 1) {

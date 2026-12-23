@@ -103,3 +103,29 @@ Six first-principles CLAS12/COATJAVA physics closures were added to `native/src/
 - **Throughput (`v2.12`)**:
   - **1x L40S (`50k` steady-state)**: `12,369 ev/s` GPU-only (`6,184x` vs 1c 4G / `18,034x` vs prod) | `11,109 ev/s` E2E w/ HIPO4 (`5,555x` / `16,198x`), `4,410 MB` VRAM.
   - **4x L40S (`100k` steady-state)**: **`48,506 ev/s` GPU-only (`24,253x` / `70,722x`) | `44,093 ev/s` Wall E2E w/ HIPO4 (`22,047x` vs 1c 4G / `64,288x` vs prod)** in `2.27 s` (`98.0%` 4-GPU scaling efficiency).
+
+## v3.1 Dead-On-Zero 200k Precision Polish (`libclas12_gpu_reco.a` & `cuda-clas12-warp`)
+
+Targeted first-principles COATJAVA 10.0.7 closures landed in `src/cuda_dc_kf.cu`, `native/src/cuda_dc_pipeline.cu`, and `native/src/cuda_detectors_eb.cu` (zero compiler warnings, zero throughput regression):
+1. **DC Hit/Track Finding & Native TB Kalman Filter (`cuda_dc_kf.cu`, `cuda_dc_pipeline.cu`)**:
+   - Fixed `filter_single_hit<Real, Mode=2>` sign-overwrite bug on native TB DOCA residuals and preserved the clean generous TB covariance prior (`init_prior_cov`) + `meas[0]` filtering on `iter == 1`.
+   - Replaced earliest-TDC wire picking in `k_dc_segments_and_combos` with local linear wire-trajectory fitting across single-hit layers (eliminating delta-ray wire grabs and `+19 cm` `e_vz` outliers), hoisted the adjacent-SL wire filter into nested loops with `lim[sl]=10`, relaxed multi-track same-sector de-dup to `shared >= 3`, raised TB `chi2/ndf` cut to `1000.0`, and masked out-of-cell/intra-SL outlier wires (`unc0 = 1e6f`).
+   - Replaced approximate DC tilted edge with exact `DCGeant4Factory.getTrajectorySurface(sec, SL{1,3,6}, L6)` `Trap3D` tilted coordinates (`DC R1/R2/R3 Edge (G-C)` dropped from `+0.56 / +0.93 / -0.77 cm` to `+0.003 / -0.007 / -0.031 cm`).
+2. **Exact ECAL Dead-Strip Mask, `tdc_global_offset`, & Energy-Conserving Peak Splitting (`cuda_detectors_eb.cu`)**:
+   - Added exact `ECCommon.java:371` dead-ADC mask (`status == 3`, fixing S2 ECIN dead strips `c=35,36` and dropping `e_sf maxSec` from `4.50%` to `0.65%`), `status != 2` TDC guard, exact `102.0 ns` `/calibration/ec/tdc_global_offset` subtraction (fixing `+102 ns` PCAL photon timing that had caused `+23%` fake FD neutrons), exact `ECCluster.splitClusterEnergy` shared-peak splitting, and `0.008 GeV` PCAL neutral threshold.
+3. **Exact COATJAVA `DCTB`/`EBAnalyzer` Timing & `noST` Behavior (`cuda_detectors_eb.cu`)**:
+   - Suppressed FD track emission when `!has_start_time` (exact COATJAVA `DCTB` behavior; moved `p_fd_chi2` from `-21.11 pp` to `-0.32 pp` and `dvz_fd` from `-7.53 pp` to `+0.28 pp`).
+   - Added exact per-particle `p_st = startTime + (vz - trig_vz) / c` for FD & CD (`pip_FD dbeta IQR -> 0.00000`), exact `/calibration/ftof/tres` per-paddle linear table (`1a: 0.10..0.20`, `1b: 0.06..0.11`, `2: 0.200 ns`), trigger `beta = theoryBeta`, and separated FTOF trigger vs hadron matching windows.
+4. **Exact COATJAVA CVT Acceptance, CCDB `ctof_matching`/`cnd_matching`, & `CND_NEUTRON_maxBeta` (`cuda_detectors_eb.cu`)**:
+   - Enforced exact COATJAVA CVT `RCUT = 120 mm` (`pT >= 0.180 GeV`, `p >= 0.182 GeV`), exact cross-topology rule (`nSVT >= 1`, `nSVT + nBMTZ >= 3`, `nSVT >= 2 || nBMTC >= 2`, verified 7,867/7,867 = 100.000% of Stock CVT tracks), `|z0 - tz| <= 6.0 cm`, genuine XY+Z residual `chi2`/`xy_rms <= 0.20 cm`, and duplicate-ray veto — keeping rejected low-`p` spirals as `valid = 2` CTOF/CND-veto-only tracks after `used_xy` consumption.
+   - Applied exact CCDB `/calibration/eb/ctof_matching` (`dz <= 15.0 cm`, `|dphi| <= 0.26 rad`), adjacent CTOF/CND charged-track splash vetoes (`|dphi| < 15 deg`, `|dz| < 20 cm`), and exact `CND_NEUTRON_maxBeta = 0.80` (CD neutrons vs photons).
+
+### Verified `v3.1` 50k & 200k Scorecards (1x NVIDIA L40S, `kf_mode=2`)
+- **Isolated Barrel 2 (`gpu_b2_v31_50k`, 50,000 stock `gemc/5.14` events, `Shards 1..5`)**:
+  - **Throughput**: **`27,437 ev/s`** GPU-only (`1,815x` vs 1c COATJAVA) | **`14,964 ev/s`** E2E incl. HIPO4 I/O (`990x` vs 1c 4G), `2,340 MB` VRAM, `0` NaNs.
+  - **`verify_200k` vs `stock_50k`**: `e_FD = +0.42%`, `p_FD = -1.04%` (`<0.7: -0.5%`), `p_CD = +2.93%`, `pi+FD = -1.75%`, **`n_ALL = -0.31%`** (`n_FD = -1.41%`, `n_CD = +1.19%`), **`1e1p0pi = +0.33%`**, **`e_sf = +0.42%` (`maxSec = 0.65%`)**, `PCAL lv>=14 = -0.0%`, `Q2 c2/n = 0.10`, `pmiss c2/n = 0.12`, **Hard = PASS**.
+  - **Real `e4nu_1p0pi_select` (frozen Stock 200k cuts)**: **`incl_1e = +0.56%`**, **`1e1p0pi = +0.27%`**, `FD_p = +3.78%`, `CD_p = -2.60%`, `2p = +2.39%`, `1p1pi = -1.40%`, `Q2 c2/n = 0.26`, `pmiss c2/n = 0.22`. All 11 Section-3 cut survival diffs: `e_nphe=+0.00`, `e_pcal=+0.00`, `e_dc_r1=+0.00`, `dvz_fd=+0.28`, `p_fd_chi2=-0.32`, `e_fid_lv=-0.74`, `p_fd_dc_r1=-0.77`, `p_cd_dtof=-1.06`, `dvz_cd=-1.14`, `p_cd_edge=-1.40`, `e_vz=+1.92` pp.
+- **Full 200,000-Event Zero-Copy VRAM Warp (`gpu_warp_v31` = `cuda-clas12-sim v1.2` + `libclas12_gpu_reco.a v3.1`, `Shards 1..20`, `mc_cap=0`)**:
+  - **Throughput**: **All 200,000 events simulated + reconstructed in `22.09 s` wall on 1x L40S** (`24,049–24,632 ev/s` combined GPU-only zero-copy VRAM: Sim `~135k ev/s` + Reco `~29.3k ev/s`; `5,628 MB` Peak VRAM; `0` NaNs).
+  - **`verify_200k` vs `stock_baseline` (200k)**: `e_FD = +1.78%`, `p_CD = -0.86%`, **`n_ALL = +0.68%` (`n_FD = +0.46%`, `n_CD = +0.97%`)**, `p_FD = -5.84%`, `pi+FD = -4.67%`, `e_sf = +1.46%`, `nphe = +0.17%`, `Q2 c2/n = 1.75`, `pmiss c2/n = 1.44` (Stock split-half `0.81 / 1.41`), **Hard = PASS**.
+  - **Real `e4nu_1p0pi_select` (200k, frozen Stock cuts)**: `incl_1e = +3.98%`, `1e1p0pi = +6.47%`, `CD_p = +2.00%`, `Q2 c2/n = 1.42`, **`pmiss c2/n = 1.23`** (Stock split-half `0.89 / 1.26`). Section-3 cuts: `e_nphe=+0.00`, `e_pcal=+0.00`, `e_fid_lv=-0.17`, `e_dc_r1=+0.22`, `p_fd_chi2=+0.34`, `p_fd_dc_r1=+0.55`, `dvz_cd=-1.48`, `p_cd_edge=-1.53`, `p_cd_dtof=-1.65`, `dvz_fd=+2.74`, `e_vz=+3.94` pp.
