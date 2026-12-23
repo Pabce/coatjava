@@ -195,6 +195,45 @@ public abstract class AKFitter {
     }
     
     
+    public double calc_chi2_only(AStateVecs sv, AMeasVecs mv) {
+        double chisq = 0;
+        this.NDF = this.NDF0;
+        int k0 = 0;
+        int kf = mv.measurements.size() - 1;
+        if (dir < 0) {
+            k0 = mv.measurements.size() - 1;
+            kf = 0;
+        }
+        if (sv.smoothed().get(k0) != null && sv.smoothed().get(kf) != null) {
+            final int n = mv.measurements.size();
+            for (int k = 0; k < n; k++) {
+                final AMeasVecs.MeasVec m = mv.measurements.get(k);
+                if (!m.skip) {
+                    final double dh = mv.dh(k, sv.smoothed().get(k));
+                    final double error = m.error;
+                    chisq += (dh * dh) / (error * error);
+                    this.NDF++;
+                }
+            }
+        }
+        if (chisq == 0) chisq = Double.NaN;
+        return chisq;
+    }
+
+    public boolean propagateFinalTrajectory(AStateVecs sv, AMeasVecs mv) {
+        final StateVec s0 = sv.smoothed().get(0);
+        if (s0 == null) return false;
+        sv.transported().put(0, s0.clone());
+        final int n = mv.measurements.size();
+        for (int k = 0; k < n - 1; k++) {
+            sv.transport(k, k + 1, mv, swimmer);
+            if (sv.transported().get(k + 1) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public double calc_chi2(AStateVecs sv, AMeasVecs mv) {
         double chisq = 0;
         this.NDF = this.NDF0;

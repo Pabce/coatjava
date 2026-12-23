@@ -24,6 +24,14 @@ public final class WarpNative {
             Double.parseDouble(System.getProperty("warp.dc.step", "1.0"));
     public static final boolean DC_DIRECT_BWD =
             Boolean.parseBoolean(System.getProperty("warp.dc.directBwd", "false"));
+    public static final double DC_AIR_STEP =
+            Double.parseDouble(System.getProperty("warp.dc.airStep", "5.0"));
+    public static final double DC_TBT_CONV_SCALE =
+            Double.parseDouble(System.getProperty("warp.dc.tbtConvScale", "1.0"));
+    public static final double DP54_TOL_SCALE =
+            Double.parseDouble(System.getProperty("warp.cvt.dp54TolScale", "5.0"));
+    public static final boolean DC_FAST_FINAL_CHISQ =
+            Boolean.parseBoolean(System.getProperty("warp.dc.fastFinalChisq", "true"));
     public static final boolean SWIM_DISABLED =
             Boolean.parseBoolean(System.getProperty("warp.swim.disable", "false"));
     public static final boolean DC_DISABLED = Boolean.getBoolean("warp.dc.disable");
@@ -51,12 +59,18 @@ public final class WarpNative {
                         loaded = true;
                     }
                 }
+                if (loaded) {
+                    nativeConfigure(DC_AIR_STEP, DC_TBT_CONV_SCALE, DP54_TOL_SCALE, DC_FAST_FINAL_CHISQ ? 1 : 0);
+                }
             } catch (Throwable t) {
                 loaded = false;
                 System.err.println("[WarpNative] Native library not loaded (" + t.getMessage() + "), using Java fallback.");
             }
         }
     }
+
+    public static native void nativeConfigure(
+            double dcAirStep, double dcTbtConvScale, double dp54TolScale, int dcFastFinalChisq);
 
     public static boolean isAvailable() {
         return loaded;

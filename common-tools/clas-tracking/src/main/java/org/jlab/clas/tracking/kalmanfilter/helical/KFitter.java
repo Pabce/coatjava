@@ -171,38 +171,53 @@ public class KFitter extends AKFitter {
         return vec;
     }
     
+    private static final boolean CVT_EARLY_STOP =
+            Boolean.parseBoolean(System.getProperty("warp.cvt.earlyStop", "true"));
+    private static final double CVT_CHI2_REL_TOL =
+            Double.parseDouble(System.getProperty("warp.cvt.chi2RelTol", "1e-3"));
+
     @Override
-    public void runFitter(AStateVecs sv, AMeasVecs mv) { 
-        // System.out.println("******************************ITER "+totNumIter);
+    public void runFitter(AStateVecs sv, AMeasVecs mv) {
         StateVec finalSmoothedOnPivot    = null;
         StateVec finalTransportedOnPivot = null;
-        
+        java.util.Map<Integer, StateVec> bestSmoothed = null;
+        java.util.Map<Integer, StateVec> bestFilteredB = null;
+        int bestNDF = this.NDF;
+
         for (int it = 0; it < totNumIter; it++) {
             this.runFitterIter(sv, mv);
-            // chi2
-            double newchisq = this.calc_chi2(sv, mv); 
-            //System.out.println("******************************ITER "+(it+1)+" "+ newchisq+" <? "+this.chi2);
-            // if curvature is 0, fit failed
-            if(Double.isNaN(newchisq) ||
-               sv.smoothed().get(0)==null ||
-               sv.smoothed().get(0).kappa==0 || 
-               Double.isNaN(sv.smoothed().get(0).kappa)) {
-                this.setFitFailed = true; 
-                break; 
-            }            
-            // if chi2 improved and curvature is non-zero, save fit results but continue iterating
-            else if(newchisq < this.chi2) {
+            double newchisq = this.calc_chi2_only(sv, mv);
+            if (Double.isNaN(newchisq) ||
+                sv.smoothed().get(0) == null ||
+                sv.smoothed().get(0).kappa == 0 ||
+                Double.isNaN(sv.smoothed().get(0).kappa)) {
+                this.setFitFailed = true;
+                break;
+            } else if (newchisq < this.chi2) {
+                final double prevChi2 = this.chi2;
                 this.chi2 = newchisq;
+                bestNDF = this.NDF;
                 finalSmoothedOnPivot    = sv.new StateVec(sv.smoothed().get(0));
                 finalTransportedOnPivot = sv.new StateVec(sv.transported(false).get(0));
-                this.setTrajectory(sv, mv);
-            }
-            // stop if chi2 got worse
-            else {
+                bestSmoothed  = new java.util.HashMap<>(sv.smoothed());
+                bestFilteredB = new java.util.HashMap<>(sv.filtered(false));
+                if (CVT_EARLY_STOP && it >= 1 && prevChi2 < Double.POSITIVE_INFINITY
+                        && (prevChi2 - newchisq) <= CVT_CHI2_REL_TOL * Math.max(1.0, prevChi2)) {
+                    break;
+                }
+            } else {
                 break;
             }
         }
-        if(!this.setFitFailed) {
+        if (!this.setFitFailed && finalSmoothedOnPivot != null) {
+            this.NDF = bestNDF;
+            sv.trackTrajS = bestSmoothed;
+            sv.trackTrajB = bestFilteredB;
+            if (!this.propagateFinalTrajectory(sv, mv)) {
+                this.setFitFailed = true;
+                return;
+            }
+            this.setTrajectory(sv, mv);
             finalSmoothedStateVec    = this.setFinalStateVector(finalSmoothedOnPivot);
             finalTransportedStateVec = this.setFinalStateVector(finalTransportedOnPivot);
         }
@@ -232,12 +247,10 @@ public class KFitter extends AKFitter {
                         return null;
                 }
 
+                final double invV = 1.0 / V;
                 for (int j = 0; j < 5; j++) {
-                    // the gain matrix
-                    K[j] = 0;
-                    for (int i = 0; i < 5; i++) {
-                        K[j] += H[i] * fVec.covMat[j][i] / V; 
-                    } 
+                    final double[] row = fVec.covMat[j];
+                    K[j] = (H[0] * row[0] + H[1] * row[1] + H[2] * row[2] + H[3] * row[3] + H[4] * row[4]) * invV;
                 }
                 if(sv.straight) {
                         K[2] = 0;
@@ -261,8 +274,11 @@ public class KFitter extends AKFitter {
                     fVec.tanL  -= K[4] * dh;
                 }
     
-                if(this.getSwimmer()!=null && !sv.straight) fVec.rollBack(mv.rollBackAngle);
-                fVec.updateFromHelix();
+                if (this.getSwimmer() != null && !sv.straight) {
+                    fVec.rollBack(mv.rollBackAngle);
+                } else {
+                    fVec.updateFromHelix();
+                }
     // sv.printlnStateVec(fVec);
                 sv.setStateVecPosAtMeasSite(fVec, mv.measurements.get(k), this.getSwimmer()); 
     // sv.printlnStateVec(fVec);
@@ -274,8 +290,11 @@ public class KFitter extends AKFitter {
                     this.NDF--;
                     mv.measurements.get(k).skip = true;
                     fVec = sv.new StateVec(vec);
-                    if(this.getSwimmer()!=null && !sv.straight) fVec.rollBack(mv.rollBackAngle);
-                    fVec.updateFromHelix();
+                    if (this.getSwimmer() != null && !sv.straight) {
+                        fVec.rollBack(mv.rollBackAngle);
+                    } else {
+                        fVec.updateFromHelix();
+                    }
                 }
             }
             return fVec;

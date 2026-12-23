@@ -63,6 +63,11 @@ struct SolenoidField {
 TorusField gTorus;
 SolenoidField gSol;
 
+double gDcAirStep = 4.0;
+double gDcTbtConvScale = 5.0;
+double gDp54TolScale = 5.0;
+bool gDcFastFinalChisq = true;
+
 // Thread-local 1-cell L1 corner caches (turns 7.5 MB torus strides into 1-cycle L1 hits!)
 struct alignas(32) TorusCellCache {
     uint64_t ver = 0;
@@ -446,11 +451,10 @@ struct DcState {
     double x, y, z, tx, ty, Q, B, deltaPath;
 };
 
-inline void rk4StepJac(int sector, double z0, double h,
-                       const RK4State& sInit, const RK4State& sPrev, double qv,
-                       RK4State& sNext, double& lastBx, double& lastBy, double& lastBz) {
-    evalBfieldTiltedTesla(sector, sInit.x + h * sPrev.x, sInit.y + h * sPrev.y, z0 + h,
-                          lastBx, lastBy, lastBz);
+inline void rk4StepJacWithB(double h,
+                            const RK4State& sInit, const RK4State& sPrev, double qv,
+                            double lastBx, double lastBy, double lastBz,
+                            RK4State& sNext) {
     const double tx = sInit.tx + h * sPrev.tx;
     const double ty = sInit.ty + h * sPrev.ty;
     sNext.x = tx;
@@ -486,19 +490,29 @@ inline void rk4StepJac(int sector, double z0, double h,
     sNext.dtydq0  = V_RK * Ay + qv * (dAy_dtx * dxdq0 + dAy_dty * dydq0);
 }
 
-inline void rk4TransportJac(int sector, double h, DcState& vec, double C[25]) {
+inline void rk4TransportJac(int sector, double h, DcState& vec, double C[25],
+                            double& bxCur, double& byCur, double& bzCur) {
     const double qv = vec.Q * V_RK;
     RK4State s0{};
     s0.x = vec.x; s0.y = vec.y; s0.tx = vec.tx; s0.ty = vec.ty;
     s0.dtxdtx0 = 1.0; s0.dtydty0 = 1.0;
     RK4State sNull{};
     RK4State s1, s2, s3, s4;
-    double bx = 0, by = 0, bz = 0;
 
-    rk4StepJac(sector, vec.z, 0.0,     s0, sNull, qv, s1, bx, by, bz);
-    rk4StepJac(sector, vec.z, 0.5 * h, s0, s1,    qv, s2, bx, by, bz);
-    rk4StepJac(sector, vec.z, 0.5 * h, s0, s2,    qv, s3, bx, by, bz);
-    rk4StepJac(sector, vec.z, h,       s0, s3,    qv, s4, bx, by, bz);
+    // Stage 1: reuse endpoint B from previous step (FSAL-B)
+    rk4StepJacWithB(0.0, s0, sNull, qv, bxCur, byCur, bzCur, s1);
+
+    // Stages 2 & 3: both at z + 0.5*h (x,y differ by O(h^2) < 20 um in 2 cm grid -> share midpoint B!)
+    double bxm, bym, bzm;
+    evalBfieldTiltedTesla(sector, s0.x + 0.5 * h * s1.x, s0.y + 0.5 * h * s1.y, vec.z + 0.5 * h, bxm, bym, bzm);
+    rk4StepJacWithB(0.5 * h, s0, s1, qv, bxm, bym, bzm, s2);
+    rk4StepJacWithB(0.5 * h, s0, s2, qv, bxm, bym, bzm, s3);
+
+    // Stage 4: evaluate endpoint B at z + h and carry forward to next step's Stage 1!
+    double bx, by, bz;
+    evalBfieldTiltedTesla(sector, s0.x + h * s3.x, s0.y + h * s3.y, vec.z + h, bx, by, bz);
+    rk4StepJacWithB(h, s0, s3, qv, bx, by, bz, s4);
+    bxCur = bx; byCur = by; bzCur = bz;
 
     const double h6 = h * (1.0 / 6.0);
     const double fx      = s0.x  + h6 * (s1.x      + 2.0 * (s2.x      + s3.x)      + s4.x);
@@ -581,21 +595,50 @@ inline void transportPlane(int sector, double zStart, double zTarget,
     const double useBeta = (beta > 1.0 || beta <= 0.0) ? 1.0 : beta;
     const double invBetaCP = 0.0136 / (useBeta * C_LIGHT * p);
 
+    const double airMax = (gDcAirStep > stepSize) ? gDcAirStep : stepSize;
+    double bxCur, byCur, bzCur;
+    evalBfieldTiltedTesla(sector, fVec.x, fVec.y, fVec.z, bxCur, byCur, bzCur);
     while (dir * z < dir * zTarget) {
         z = fVec.z;
         const double tx = fVec.tx;
         const double ty = fVec.ty;
         const double X0 = getX0(z, dcZ);
-        double s = dir * stepSize;
-        if (dir * (z + s) > dir * zTarget) {
+        double useStep = stepSize;
+        if (X0 == AIR_RADLEN && airMax > stepSize) {
+            const double bMag = std::sqrt(bxCur * bxCur + byCur * byCur + bzCur * bzCur);
+            const double qB = std::abs(fVec.Q) * bMag;
+            double adapt = (qB > 1e-6) ? (1.0 / qB) : airMax;
+            if (adapt > airMax) adapt = airMax;
+            if (adapt < stepSize) adapt = stepSize;
+            useStep = adapt;
+        }
+        double s = dir * useStep;
+        if (X0 == AIR_RADLEN && airMax > stepSize) {
+            // Clamp strictly INTO next Argon chamber entry boundary (+1e-4) so next step gets ARGON_RADLEN!
+            double lim = zTarget;
+            if (dir > 0.0) {
+                for (int i = 1; i <= 11; i += 2) {
+                    const double b = dcZ[i] - 0.01 + 1e-4;
+                    if (b > z + 1e-6 && b < lim) { lim = b; break; }
+                }
+                if (z + s > lim) s = lim - z;
+            } else {
+                for (int i = 12; i >= 2; i -= 2) {
+                    const double b = dcZ[i] + 0.01 - 1e-4;
+                    if (b < z - 1e-6 && b > lim) { lim = b; break; }
+                }
+                if (z + s < lim) s = lim - z;
+            }
+        } else if (dir * (z + s) > dir * zTarget) {
             s = dir * std::abs(zTarget - z);
         }
-        rk4TransportJac(sector, s, fVec, fCov);
+        rk4TransportJac(sector, s, fVec, fCov, bxCur, byCur, bzCur);
 
         const double absS = std::abs(s);
         if (absS > 0.0) {
             const double t_ov_X0 = absS / X0;
-            const double sctRMS = invBetaCP * std::sqrt(t_ov_X0) * (1.0 + 0.038 * std::log(t_ov_X0));
+            const double logArg = (X0 == AIR_RADLEN && absS > stepSize) ? (stepSize / X0) : t_ov_X0;
+            const double sctRMS = invBetaCP * std::sqrt(t_ov_X0) * (1.0 + 0.038 * std::log(logArg));
             const double sct2 = sctRMS * sctRMS;
             const double onePlusT2 = 1.0 + tx * tx + ty * ty;
             const double fac = onePlusT2 * sct2;
@@ -604,7 +647,7 @@ inline void transportPlane(int sector, double zStart, double zTarget,
             fCov[17] += (tx * ty) * fac;
             fCov[18] += (1.0 + ty * ty) * fac;
         }
-        if (std::abs(fVec.B - BatMeas) < 0.0001) {
+        if (absS >= 0.5 * stepSize && std::abs(fVec.B - BatMeas) < 0.0001) {
             stepSize *= 2.0;
         }
         BatMeas = fVec.B;
@@ -641,10 +684,9 @@ inline bool shermanMorrisonFilter(double h0, double h1, double V, double C[25], 
     return true;
 }
 
-inline void rk4StepNoJac(int sector, double z0, double h,
-                         const double s0[4], const double sp[4], double qv,
-                         double sn[4], double& bx, double& by, double& bz) {
-    evalBfieldTiltedTesla(sector, s0[0] + h * sp[0], s0[1] + h * sp[1], z0 + h, bx, by, bz);
+inline void rk4StepNoJacWithB(double h,
+                              const double s0[4], const double sp[4], double qv,
+                              double bx, double by, double bz, double sn[4]) {
     const double tx = s0[2] + h * sp[2];
     const double ty = s0[3] + h * sp[3];
     sn[0] = tx;
@@ -665,15 +707,28 @@ inline void swimToZNative(int sector, double z0, double initStepSize, DcState& v
     const double qv = vec.Q * V_RK;
     const double sNull[4] = {0, 0, 0, 0};
 
+    const double airMaxSw = (gDcAirStep > stepSize) ? gDcAirStep : stepSize;
     while (travelSign * vec.z < travelSign * z0) {
-        double s = travelSign * stepSize;
+        double useSw = stepSize;
+        if (airMaxSw > stepSize) {
+            const double bMag = std::sqrt(bx * bx + by * by + bz * bz);
+            const double qB = std::abs(vec.Q) * bMag;
+            double adapt = (qB > 1e-6) ? (1.0 / qB) : airMaxSw;
+            if (adapt > airMaxSw) adapt = airMaxSw;
+            if (adapt < stepSize) adapt = stepSize;
+            useSw = adapt;
+        }
+        double s = travelSign * useSw;
         if (travelSign * (vec.z + s) > travelSign * z0) s = travelSign * std::abs(z0 - vec.z);
         double s0[4] = {vec.x, vec.y, vec.tx, vec.ty};
         double s1[4], s2[4], s3[4], s4[4];
-        rk4StepNoJac(sector, vec.z, 0.0,     s0, sNull, qv, s1, bx, by, bz);
-        rk4StepNoJac(sector, vec.z, 0.5 * s, s0, s1,    qv, s2, bx, by, bz);
-        rk4StepNoJac(sector, vec.z, 0.5 * s, s0, s2,    qv, s3, bx, by, bz);
-        rk4StepNoJac(sector, vec.z, s,       s0, s3,    qv, s4, bx, by, bz);
+        rk4StepNoJacWithB(0.0, s0, sNull, qv, bx, by, bz, s1);
+        double bxm, bym, bzm;
+        evalBfieldTiltedTesla(sector, s0[0] + 0.5 * s * s1[0], s0[1] + 0.5 * s * s1[1], vec.z + 0.5 * s, bxm, bym, bzm);
+        rk4StepNoJacWithB(0.5 * s, s0, s1, qv, bxm, bym, bzm, s2);
+        rk4StepNoJacWithB(0.5 * s, s0, s2, qv, bxm, bym, bzm, s3);
+        evalBfieldTiltedTesla(sector, s0[0] + s * s3[0], s0[1] + s * s3[1], vec.z + s, bx, by, bz);
+        rk4StepNoJacWithB(s, s0, s3, qv, bx, by, bz, s4);
         const double h6 = s * (1.0 / 6.0);
         vec.z  += s;
         vec.x  += h6 * (s1[0] + 2.0 * (s2[0] + s3[0]) + s4[0]);
@@ -886,14 +941,15 @@ int dp54SwimSurface(int charge, double pTot, const double uInit[6],
     // Error coefficients (b_i - b*_i)
     constexpr double e1  = 71.0/57600.0,   e3  = -71.0/16695.0,   e4  = 71.0/1920.0,    e5  = -17253.0/339200.0, e6 = 22.0/525.0, e7 = -1.0/40.0;
 
+    const double tolScale = (gDp54TolScale > 0.1) ? gDp54TolScale : 1.0;
     // Safe mode-aware max step so we NEVER jump across a CVT cylinder or beamline z=2 boundary!
-    double hMax = (sp.mode == 1 && !needBdl) ? 0.04 : 0.08;
+    double hMax = (sp.mode == 1 && !needBdl) ? 0.06 : 0.09;
     if (sp.mode == 2) {
-        hMax = std::min(0.04, std::max(0.008, 0.25 * sp.p6));
+        hMax = std::min(0.06, std::max(0.01, 0.35 * sp.p6));
     } else if (sp.mode == 4) {
         hMax = 0.05;
     } else if (sp.mode == 3 || sp.mode == 5) {
-        hMax = std::min(0.06, std::max(0.01, 0.35 * sp.p6));
+        hMax = std::min(0.08, std::max(0.015, 0.40 * sp.p6));
     }
     double h = std::min(hMax, std::max(initStep_m, 0.01));
     if (sp.mode == 2 || sp.mode == 1) {
@@ -902,9 +958,8 @@ int dp54SwimSurface(int charge, double pTot, const double uInit[6],
         else if (dEst < h) h = std::max(0.0005, dEst);
     }
     const double hMin = 1e-6;
-    // Tight position & direction tolerances (2 microns, 5 microrad)
-    constexpr double tolPos = 2e-6;
-    constexpr double tolDir = 5e-6;
+    const double tolPos = 2e-6 * tolScale;
+    const double tolDir = 5e-6 * tolScale;
 
     double k1[6], k2[6], k3[6], k4[6], k5[6], k6[6], k7[6];
     double uNext[6], ut[6];
@@ -1164,6 +1219,15 @@ int dp54SwimSurface(int charge, double pTot, const double uInit[6],
 
 extern "C" {
 
+JNIEXPORT void JNICALL Java_org_jlab_clas_reco_WarpNative_nativeConfigure(
+    JNIEnv*, jclass, jdouble dcAirStep, jdouble dcTbtConvScale, jdouble dp54TolScale, jint dcFastFinalChisq)
+{
+    gDcAirStep = (dcAirStep > 0.0) ? dcAirStep : 1.0;
+    gDcTbtConvScale = (dcTbtConvScale > 0.0) ? dcTbtConvScale : 1.0;
+    gDp54TolScale = (dp54TolScale > 0.0) ? dp54TolScale : 1.0;
+    gDcFastFinalChisq = (dcFastFinalChisq != 0);
+}
+
 JNIEXPORT void JNICALL Java_org_jlab_clas_reco_WarpNative_nativeInitMagFields(
     JNIEnv* env, jclass,
     jfloatArray torusData, jintArray torusDims, jdoubleArray torusParams,
@@ -1341,14 +1405,20 @@ JNIEXPORT void JNICALL Java_org_jlab_clas_reco_WarpNative_nativeRunDcKalman(
 
     double outTrajBuf[64 * 9];
     double outH1Buf[64];
-    auto calcFinalChisq = [&]() -> double {
+    auto calcFinalChisq = [&](bool needCov1) -> double {
         int last = nMeas - 1;
         double chi2 = 0.0;
         double path = 0.0;
         transportPlane(sector, measZ[last], measZ[0], traj[last], covs[last], beta, stepSize, dcZ, traj[0], covs[0]);
         for (int k = 0; k < nMeas; ++k) {
             if (k > 0) {
-                transportPlane(sector, measZ[k - 1], measZ[k], traj[k - 1], covs[k - 1], beta, stepSize, dcZ, traj[k], covs[k]);
+                if (gDcFastFinalChisq && !(needCov1 && k == 1)) {
+                    traj[k] = traj[k - 1];
+                    traj[k].deltaPath = 0.0;
+                    swimToZNative(sector, measZ[k], stepSize, traj[k]);
+                } else {
+                    transportPlane(sector, measZ[k - 1], measZ[k], traj[k - 1], covs[k - 1], beta, stepSize, dcZ, traj[k], covs[k]);
+                }
             }
             const DcState& s = traj[k];
             path += s.deltaPath;
@@ -1380,7 +1450,7 @@ JNIEXPORT void JNICALL Java_org_jlab_clas_reco_WarpNative_nativeRunDcKalman(
         for (int k = 0; k < nMeas - 1; ++k) {
             transportPlane(sector, measZ[k], measZ[k + 1], traj[k], covs[k], beta, stepSize, dcZ, traj[k + 1], covs[k + 1]);
         }
-        chi2 = calcFinalChisq();
+        chi2 = calcFinalChisq(true);
         if (nMeas > 1) std::memcpy(covs[0], covs[1], 25 * sizeof(double));
         initialState = traj[nMeas - 1];
         std::memcpy(initialCov, covs[nMeas - 1], 25 * sizeof(double));
@@ -1444,11 +1514,12 @@ JNIEXPORT void JNICALL Java_org_jlab_clas_reco_WarpNative_nativeRunDcKalman(
                             it = totNumIter;
                         }
                     } else {
-                        if (std::abs(cur.Q  - finalState.Q)  < 5.5e-5 &&
-                            std::abs(cur.x  - finalState.x)  < 5.0e-4 &&
-                            std::abs(cur.y  - finalState.y)  < 2.1e-3 &&
-                            std::abs(cur.tx - finalState.tx) < 8.8e-6 &&
-                            std::abs(cur.ty - finalState.ty) < 1.4e-5) {
+                        const double cs = gDcTbtConvScale;
+                        if (std::abs(cur.Q  - finalState.Q)  < 5.5e-5 * cs &&
+                            std::abs(cur.x  - finalState.x)  < 5.0e-4 * cs &&
+                            std::abs(cur.y  - finalState.y)  < 2.1e-3 * cs &&
+                            std::abs(cur.tx - finalState.tx) < 8.8e-6 * cs &&
+                            std::abs(cur.ty - finalState.ty) < 1.4e-5 * cs) {
                             it = totNumIter;
                         }
                     }
@@ -1464,14 +1535,14 @@ JNIEXPORT void JNICALL Java_org_jlab_clas_reco_WarpNative_nativeRunDcKalman(
         finalState = traj[nMeas - 1];
         std::memcpy(finalCov, covs[nMeas - 1], 25 * sizeof(double));
     }
-    chi2 = calcFinalChisq();
+    chi2 = calcFinalChisq(false);
     if (std::isnan(chi2)) setFitFailed = true;
     if (tbt && chi2 > initChi2) {
         finalState = initialState;
         std::memcpy(finalCov, initialCov, 25 * sizeof(double));
         traj[nMeas - 1] = initialState;
         std::memcpy(covs[nMeas - 1], initialCov, 25 * sizeof(double));
-        chi2 = calcFinalChisq();
+        chi2 = calcFinalChisq(false);
     }
 
     double ofs[10] = {finalState.x, finalState.y, finalState.z, finalState.tx, finalState.ty,
