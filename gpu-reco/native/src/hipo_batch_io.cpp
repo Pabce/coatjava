@@ -117,10 +117,12 @@ bool read_mchipo_to_batch(const std::string& path, HostRawBatch& out, int max_ev
     bool ok_rf  = dict.hasSchema("RUN::rf");
     bool ok_mce = dict.hasSchema("MC::Event");
     bool ok_mcp = dict.hasSchema("MC::Particle");
+    bool ok_mcl = dict.hasSchema("MC::Lund");
     hipo::bank b_cfg = ok_cfg ? hipo::bank(dict.getSchema("RUN::config")) : hipo::bank();
     hipo::bank b_rf  = ok_rf  ? hipo::bank(dict.getSchema("RUN::rf"))     : hipo::bank();
     hipo::bank b_mce = ok_mce ? hipo::bank(dict.getSchema("MC::Event"))   : hipo::bank();
     hipo::bank b_mcp = ok_mcp ? hipo::bank(dict.getSchema("MC::Particle")): hipo::bank();
+    hipo::bank b_mcl = ok_mcl ? hipo::bank(dict.getSchema("MC::Lund"))    : hipo::bank();
 
     TdcCols c_dc  = make_tdc(dict, "DC::tdc");
     AdcCols c_fa  = make_adc(dict, "FTOF::adc"); TdcCols c_ft  = make_tdc(dict, "FTOF::tdc");
@@ -131,7 +133,7 @@ bool read_mchipo_to_batch(const std::string& path, HostRawBatch& out, int max_ev
     AdcCols c_bst = make_adc(dict, "BST::adc");
     AdcCols c_bmt = make_adc(dict, "BMT::adc");
 
-    out.mc_p_off.push_back(0); out.mc_t_off.push_back(0); out.dc_off.push_back(0);
+    out.mc_p_off.push_back(0); out.mc_l_off.push_back(0); out.mc_t_off.push_back(0); out.dc_off.push_back(0);
     out.ftof_adc.off.push_back(0); out.ftof_tdc.off.push_back(0);
     out.ecal_adc.off.push_back(0); out.ecal_tdc.off.push_back(0);
     out.htcc_adc.off.push_back(0); out.htcc_tdc.off.push_back(0);
@@ -194,6 +196,20 @@ bool read_mchipo_to_batch(const std::string& path, HostRawBatch& out, int max_ev
             }
         }
         out.mc_p_off.push_back((int32_t)out.mc_p_pid.size());
+        if (ok_mcl) {
+            ev.getStructure(b_mcl);
+            int nr = b_mcl.getRows();
+            for (int r = 0; r < nr; ++r) {
+                out.mc_l_rows.push_back(HostRawBatch::McLundRow{
+                    (int8_t)b_mcl.getByte(0, r), (int8_t)b_mcl.getByte(2, r), (int8_t)b_mcl.getByte(4, r), (int8_t)b_mcl.getByte(5, r),
+                    (int32_t)b_mcl.getInt(3, r), b_mcl.getFloat(1, r),
+                    b_mcl.getFloat(6, r), b_mcl.getFloat(7, r), b_mcl.getFloat(8, r),
+                    b_mcl.getFloat(9, r), b_mcl.getFloat(10, r),
+                    b_mcl.getFloat(11, r), b_mcl.getFloat(12, r), b_mcl.getFloat(13, r)
+                });
+            }
+        }
+        out.mc_l_off.push_back((int32_t)out.mc_l_rows.size());
         out.mc_t_off.push_back(0); // skip MC::True parsing overhead (geometric+momentum MC::RecMatch!)
 
         if (c_dc.ok) {
