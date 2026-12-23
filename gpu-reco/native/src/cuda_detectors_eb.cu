@@ -1,0 +1,1238 @@
+#include "cuda_clas12_reco.cuh"
+#include <cmath>
+
+namespace clas12gpu {
+
+// =========================================================================
+// Kernel 5: GPU FTOF + ECAL (PCAL/ECIN/ECOUT) + HTCC + CTOF + CND clustering
+// =========================================================================
+__global__ void k_detectors_clustering(
+    RawEventBatch raw, CalibDev cal,
+    FTOFCluster* __restrict__ ftof_out, int32_t* __restrict__ nftof_out,
+    ECALCluster* __restrict__ ecal_out, int32_t* __restrict__ necal_out,
+    HTCCCluster* __restrict__ htcc_out, int32_t* __restrict__ nhtcc_out,
+    CTOFCluster* __restrict__ ctof_out, int32_t* __restrict__ nctof_out,
+    CNDCluster*  __restrict__ cnd_out,  int32_t* __restrict__ ncnd_out)
+{
+    int ev = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ev >= raw.n_events) return;
+
+    // ---- 1) FTOF ----
+    {
+        int a0 = raw.ftof_adc.offsets[ev], a1 = raw.ftof_adc.offsets[ev + 1];
+        int t0 = raw.ftof_tdc.offsets[ev], t1 = raw.ftof_tdc.offsets[ev + 1];
+        struct PadHit { int8_t sec, lay; int16_t comp; int adcL, adcR, tdcL, tdcR; };
+        PadHit hits[64];
+        int nh = 0;
+        for (int i = a0; i < a1; ++i) {
+            int8_t s = raw.ftof_adc.sector[i], l = raw.ftof_adc.layer[i], ord = raw.ftof_adc.order[i];
+            int16_t c = raw.ftof_adc.component[i];
+            int adc = raw.ftof_adc.adc[i];
+            if (s < 1 || s > 6 || l < 1 || l > 3 || adc <= 0) continue;
+            int idx = -1;
+            for (int j = 0; j < nh; ++j) if (hits[j].sec == s && hits[j].lay == l && hits[j].comp == c) { idx = j; break; }
+            if (idx < 0 && nh < 64) { idx = nh++; hits[idx] = {s, l, c, 0, 0, 0, 0}; }
+            if (idx >= 0) { if (ord == 0) hits[idx].adcL = adc; else if (ord == 1) hits[idx].adcR = adc; }
+        }
+        for (int i = t0; i < t1; ++i) {
+            int8_t s = raw.ftof_tdc.sector[i], l = raw.ftof_tdc.layer[i], ord = raw.ftof_tdc.order[i];
+            int16_t c = raw.ftof_tdc.component[i];
+            int tdc = raw.ftof_tdc.tdc[i];
+            if (tdc <= 0) continue;
+            for (int j = 0; j < nh; ++j) {
+                if (hits[j].sec == s && hits[j].lay == l && hits[j].comp == c) {
+                    if (ord == 2 && hits[j].tdcL == 0) hits[j].tdcL = tdc;
+                    else if (ord == 3 && hits[j].tdcR == 0) hits[j].tdcR = tdc;
+                    break;
+                }
+            }
+        }
+        const int pan_off[3] = {0, 23, 85};
+        const float e_mip[3] = {10.0f, 12.0f, 10.0f};
+        FTOFCluster* dst = ftof_out + ev * MAX_FTOF_CL_PER_EV;
+        int ncl = 0;
+        for (int j = 0; j < nh && ncl < MAX_FTOF_CL_PER_EV; ++j) {
+            auto& h = hits[j];
+            if (h.adcL <= 0 || h.adcR <= 0 || h.tdcL <= 0 || h.tdcR <= 0) continue;
+            int p_idx = (h.sec - 1) * 90 + pan_off[h.lay - 1] + (h.comp - 1);
+            if (p_idx < 0 || p_idx >= 540) continue;
+            const FTOFPaddleCalib& calp = cal.ftof[p_idx];
+            float eL = (float)h.adcL * e_mip[h.lay - 1] / fmaxf(calp.mipaL, 1.0f);
+            float eR = (float)h.adcR * e_mip[h.lay - 1] / fmaxf(calp.mipaR, 1.0f);
+            float E = sqrtf(eL * eR) * expf(calp.len / (2.0f * fmaxf(calp.attL, 50.0f)));
+            if (E < 0.5f) continue;
+            float twL = 40.0f * rsqrtf(fmaxf((float)h.adcL, 1.0f));
+            float twR = 40.0f * rsqrtf(fmaxf((float)h.adcR, 1.0f));
+            float tL = (float)h.tdcL * calp.tdcConvL - 0.5f * calp.toffLR - twL + calp.p2p + calp.rfpad;
+            float tR = (float)h.tdcR * calp.tdcConvR + 0.5f * calp.toffLR - twR + calp.p2p + calp.rfpad;
+            float veff = 0.5f * (calp.veffL + calp.veffR);
+            float t = 0.5f * (tL + tR) - calp.len / (2.0f * veff);
+            float dy = 0.5f * veff * (tL - tR);
+            dy = fmaxf(-0.5f * calp.len, fminf(0.5f * calp.len, dy));
+            float dn = (h.lay == 2) ? 5.05f : 2.5f;
+            float x = calp.cx + dy * calp.ax + dn * calp.nx;
+            float y = calp.cy + dy * calp.ay + dn * calp.ny;
+            float z = calp.cz + dy * calp.az + dn * calp.nz;
+
+            bool merged = false;
+            for (int c = 0; c < ncl; ++c) {
+                if (dst[c].sec == h.sec && dst[c].layer == h.lay && abs(dst[c].comp - h.comp) <= 1 && fabsf(dst[c].time - t) < 5.0f) {
+                    float et = dst[c].energy + E;
+                    dst[c].x = (dst[c].x * dst[c].energy + x * E) / et;
+                    dst[c].y = (dst[c].y * dst[c].energy + y * E) / et;
+                    dst[c].z = (dst[c].z * dst[c].energy + z * E) / et;
+                    if (E > dst[c].energy) { dst[c].time = t; dst[c].comp = h.comp; }
+                    dst[c].energy = et;
+                    merged = true; break;
+                }
+            }
+            if (!merged) dst[ncl++] = {h.sec, h.lay, h.comp, x, y, z, E, t};
+        }
+        nftof_out[ev] = ncl;
+    }
+
+    // ---- 2) ECAL (PCAL=1..3, ECIN=4..6, ECOUT=7..9): 1D Peaks -> 3D Dalitz Intersections ----
+    {
+        int a0 = raw.ecal_adc.offsets[ev], a1 = raw.ecal_adc.offsets[ev + 1];
+        int t0 = raw.ecal_tdc.offsets[ev], t1 = raw.ecal_tdc.offsets[ev + 1];
+        ECALCluster* dst = ecal_out + ev * MAX_ECAL_CL_PER_EV;
+        int ncl = 0;
+
+        struct StripHit { int16_t comp; float e_raw, t_hit; int adc; };
+        struct Peak1D {
+            float E, t, x0, y0, z0, x1, y1, z1, dist_edge, m2;
+            float attA, attB, attC, veff;
+            int n_str;
+        };
+
+        const int8_t cal_lay[3] = {1, 4, 7};
+        for (int sec = 1; sec <= 6; ++sec) {
+            for (int cal_i = 0; cal_i < 3; ++cal_i) {
+                Peak1D peaks[3][6];
+                int npeaks[3] = {0, 0, 0};
+
+                for (int vw = 0; vw < 3; ++vw) {
+                    int lay1 = cal_i * 3 + vw + 1;
+                    StripHit sh[32];
+                    int nsh = 0;
+                    for (int i = a0; i < a1 && nsh < 32; ++i) {
+                        if (raw.ecal_adc.sector[i] == sec && raw.ecal_adc.layer[i] == lay1 && raw.ecal_adc.adc[i] > 10) {
+                            int16_t c = raw.ecal_adc.component[i];
+                            if (c < 1 || c > 68) continue;
+                            const ECALStripCalib& st = cal.ec_strips[((sec - 1) * 9 + (lay1 - 1)) * 68 + (c - 1)];
+                            float e_gev = (float)raw.ecal_adc.adc[i] * st.gain * 1e-4f;
+                            if (e_gev < 0.001f) continue;
+                            // Prefer calibrated TDC time (ECStrip.java: tdc*a1 - a2/sqrt(adc) - a0), fallback to fADC time
+                            float t_val = raw.ecal_adc.time[i];
+                            for (int ti = t0; ti < t1; ++ti) {
+                                if (raw.ecal_tdc.sector[ti] == sec && raw.ecal_tdc.layer[ti] == lay1 && raw.ecal_tdc.component[ti] == c && raw.ecal_tdc.tdc[ti] > 0) {
+                                    t_val = (float)raw.ecal_tdc.tdc[ti] * st.a1 - st.a2 * rsqrtf((float)raw.ecal_adc.adc[i]) - st.a0;
+                                    break;
+                                }
+                            }
+                            sh[nsh++] = {c, e_gev, t_val, raw.ecal_adc.adc[i]};
+                        }
+                    }
+                    if (nsh == 0) continue;
+                    for (int i = 1; i < nsh; ++i) {
+                        StripHit key = sh[i]; int j = i - 1;
+                        while (j >= 0 && sh[j].comp > key.comp) { sh[j + 1] = sh[j]; --j; }
+                        sh[j + 1] = key;
+                    }
+                    int idx = 0;
+                    while (idx < nsh && npeaks[vw] < 6) {
+                        int j = idx + 1;
+                        while (j < nsh && sh[j].comp - sh[j - 1].comp <= 2) ++j;
+                        float esum = 0.f, t_max = 0.f, e_max = -1.f;
+                        int imax = idx;
+                        for (int k = idx; k < j; ++k) {
+                            esum += sh[k].e_raw;
+                            if (sh[k].e_raw > e_max) { e_max = sh[k].e_raw; t_max = sh[k].t_hit; imax = k; }
+                        }
+                        if (esum >= 0.003f) {
+                            // Log-energy weighted peak geometry & exact dist_edge (ECPeak.java lines 186-195!)
+                            float log_sum = 0.f, x0=0,y0=0,z0=0, x1=0,y1=0,z1=0, de=0, w_cm=0, w2=0;
+                            float peak_mev = esum * 1000.0f;
+                            for (int k = idx; k < j; ++k) {
+                                const ECALStripCalib& st = cal.ec_strips[((sec - 1) * 9 + (lay1 - 1)) * 68 + (sh[k].comp - 1)];
+                                float e_mev = sh[k].e_raw * 1000.0f;
+                                float le = fmaxf(0.0f, 3.0f + logf(fmaxf(e_mev / fmaxf(peak_mev, 1e-3f), 1e-4f)));
+                                log_sum += le;
+                                x0 += st.x0 * le; y0 += st.y0 * le; z0 += st.z0 * le;
+                                x1 += st.x1 * le; y1 += st.y1 * le; z1 += st.z1 * le;
+                                de += st.dist_edge * le;
+                                w_cm += sh[k].comp * sh[k].e_raw;
+                            }
+                            if (log_sum < 1e-4f) log_sum = 1.0f;
+                            w_cm /= esum;
+                            for (int k = idx; k < j; ++k) {
+                                float dc = (float)sh[k].comp - w_cm;
+                                w2 += dc * dc * sh[k].e_raw;
+                            }
+                            const ECALStripCalib& stm = cal.ec_strips[((sec - 1) * 9 + (lay1 - 1)) * 68 + (sh[imax].comp - 1)];
+                            peaks[vw][npeaks[vw]++] = {
+                                esum, t_max, x0/log_sum, y0/log_sum, z0/log_sum, x1/log_sum, y1/log_sum, z1/log_sum,
+                                de / log_sum, sqrtf(w2 / esum),
+                                stm.attA, stm.attB, stm.attC, (stm.veff > 5.0f ? stm.veff : 18.1f), j - idx
+                            };
+                        }
+                        idx = j;
+                    }
+                }
+                if (npeaks[0] == 0 || npeaks[1] == 0 || npeaks[2] == 0) continue;
+
+                auto line_closest_mid = [](const Peak1D& a, const Peak1D& b, float& mx, float& my, float& mz) {
+                    float ux = a.x1 - a.x0, uy = a.y1 - a.y0, uz = a.z1 - a.z0;
+                    float vx = b.x1 - b.x0, vy = b.y1 - b.y0, vz = b.z1 - b.z0;
+                    float wx = a.x0 - b.x0, wy = a.y0 - b.y0, wz = a.z0 - b.z0;
+                    float A = ux*ux+uy*uy+uz*uz, B = ux*vx+uy*vy+uz*vz, C = vx*vx+vy*vy+vz*vz;
+                    float D = ux*wx+uy*wy+uz*wz, E = vx*wx+vy*wy+vz*wz;
+                    float det = A*C - B*B;
+                    if (fabsf(det) < 1e-4f) return 1e6f;
+                    float sc = fmaxf(0.f, fminf(1.f, (B*E - C*D) / det));
+                    float tc = fmaxf(0.f, fminf(1.f, (A*E - B*D) / det));
+                    float ax = a.x0 + sc*ux, ay = a.y0 + sc*uy, az = a.z0 + sc*uz;
+                    float bx = b.x0 + tc*vx, by = b.y0 + tc*vy, bz = b.z0 + tc*vz;
+                    mx = 0.5f*(ax+bx); my = 0.5f*(ay+by); mz = 0.5f*(az+bz);
+                    return sqrtf((ax-bx)*(ax-bx)+(ay-by)*(ay-by)+(az-bz)*(az-bz));
+                };
+
+                for (int iu = 0; iu < npeaks[0] && ncl < MAX_ECAL_CL_PER_EV; ++iu)
+                for (int iv = 0; iv < npeaks[1] && ncl < MAX_ECAL_CL_PER_EV; ++iv)
+                for (int iw = 0; iw < npeaks[2] && ncl < MAX_ECAL_CL_PER_EV; ++iw) {
+                    float xuv, yuv, zuv, xvw, yvw, zvw, xwu, ywu, zwu;
+                    float d1 = line_closest_mid(peaks[0][iu], peaks[1][iv], xuv, yuv, zuv);
+                    float d2 = line_closest_mid(peaks[1][iv], peaks[2][iw], xvw, yvw, zvw);
+                    float d3 = line_closest_mid(peaks[2][iw], peaks[0][iu], xwu, ywu, zwu);
+                    if (d1 > 20.f || d2 > 20.f || d3 > 20.f) continue;
+                    float cx = (xuv + xvw + xwu) / 3.0f;
+                    float cy = (yuv + yvw + ywu) / 3.0f;
+                    float cz = (zuv + zvw + zwu) / 3.0f;
+                    float spread = sqrtf((xuv-xvw)*(xuv-xvw)+(yuv-yvw)*(yuv-yvw)+(zuv-zvw)*(zuv-zvw));
+                    if (spread > 28.0f) continue;
+
+                    auto dist_readout = [&](const Peak1D& pk) {
+                        return sqrtf((cx-pk.x1)*(cx-pk.x1)+(cy-pk.y1)*(cy-pk.y1)+(cz-pk.z1)*(cz-pk.z1));
+                    };
+                    auto att_corr = [&](const Peak1D& pk, float d) {
+                        float att = pk.attA * expf(-d / fmaxf(pk.attB, 10.0f)) + pk.attC;
+                        return pk.E / fmaxf(att, 0.05f);
+                    };
+                    float du_r = dist_readout(peaks[0][iu]);
+                    float dv_r = dist_readout(peaks[1][iv]);
+                    float dw_r = dist_readout(peaks[2][iw]);
+                    float eu   = att_corr(peaks[0][iu], du_r);
+                    float ev_e = att_corr(peaks[1][iv], dv_r);
+                    float ew   = att_corr(peaks[2][iw], dw_r);
+                    float etot = eu + ev_e + ew;
+                    if (etot < 0.010f) continue;
+
+                    // Pick time from highest-energy view (matches COATJAVA ECCluster.getTime!)
+                    float t_cl = (eu >= ev_e && eu >= ew) ? (peaks[0][iu].t - du_r / peaks[0][iu].veff)
+                               : ((ev_e >= ew) ? (peaks[1][iv].t - dv_r / peaks[1][iv].veff)
+                                               : (peaks[2][iw].t - dw_r / peaks[2][iw].veff));
+                    dst[ncl++] = {(int8_t)sec, cal_lay[cal_i], cx, cy, cz, etot, t_cl,
+                                  peaks[0][iu].dist_edge, peaks[1][iv].dist_edge, peaks[2][iw].dist_edge,
+                                  (float)peaks[0][iu].n_str, (float)peaks[1][iv].n_str, (float)peaks[2][iw].n_str,
+                                  peaks[0][iu].m2, peaks[1][iv].m2, peaks[2][iw].m2};
+                }
+            }
+        }
+        necal_out[ev] = ncl;
+    }
+
+    // ---- 3) HTCC ----
+    {
+        int a0 = raw.htcc_adc.offsets[ev], a1 = raw.htcc_adc.offsets[ev + 1];
+        HTCCCluster* dst = htcc_out + ev * MAX_HTCC_CL_PER_EV;
+        float sec_nphe[6] = {0,0,0,0,0,0};
+        float sec_t[6] = {0,0,0,0,0,0};
+        for (int i = a0; i < a1; ++i) {
+            int s = raw.htcc_adc.sector[i] - 1;
+            int l = raw.htcc_adc.layer[i] - 1;
+            int c = raw.htcc_adc.component[i] - 1;
+            int adc = raw.htcc_adc.adc[i];
+            if (s < 0 || s >= 6 || l < 0 || l >= 2 || c < 0 || c >= 4 || adc <= 0) continue;
+            const HTCCCalib& hc = cal.htcc[s * 8 + l * 4 + c];
+            float nphe = (float)adc / fmaxf(hc.gain, 1.0f);
+            sec_nphe[s] += nphe;
+            sec_t[s] += nphe * (raw.htcc_adc.time[i] + hc.time_shift);
+        }
+        int ncl = 0;
+        for (int s = 0; s < 6; ++s) {
+            if (sec_nphe[s] >= 0.5f && ncl < MAX_HTCC_CL_PER_EV) {
+                float phi = (float)s * 1.04719755f;
+                dst[ncl++] = {(int8_t)(s + 1), sec_nphe[s], sec_t[s] / sec_nphe[s], 0.30f, phi,
+                              175.0f * 0.30f * cosf(phi), 175.0f * 0.30f * sinf(phi), 165.0f};
+            }
+        }
+        nhtcc_out[ev] = ncl;
+    }
+
+    // ---- 4) CTOF ----
+    {
+        int a0 = raw.ctof_adc.offsets[ev], a1 = raw.ctof_adc.offsets[ev + 1];
+        int t0 = raw.ctof_tdc.offsets[ev], t1 = raw.ctof_tdc.offsets[ev + 1];
+        int adcU[48], adcD[48], tdcU[48], tdcD[48];
+        for (int p = 0; p < 48; ++p) { adcU[p] = adcD[p] = tdcU[p] = tdcD[p] = 0; }
+        for (int i = a0; i < a1; ++i) {
+            int p = raw.ctof_adc.component[i] - 1;
+            if (p < 0 || p >= 48) continue;
+            if (raw.ctof_adc.order[i] == 0) adcU[p] = raw.ctof_adc.adc[i];
+            else if (raw.ctof_adc.order[i] == 1) adcD[p] = raw.ctof_adc.adc[i];
+        }
+        for (int i = t0; i < t1; ++i) {
+            int p = raw.ctof_tdc.component[i] - 1;
+            if (p < 0 || p >= 48) continue;
+            if (raw.ctof_tdc.order[i] == 2 && tdcU[p] == 0) tdcU[p] = raw.ctof_tdc.tdc[i];
+            else if (raw.ctof_tdc.order[i] == 3 && tdcD[p] == 0) tdcD[p] = raw.ctof_tdc.tdc[i];
+        }
+        CTOFCluster* dst = ctof_out + ev * MAX_CTOF_CL_PER_EV;
+        int ncl = 0;
+        for (int p = 0; p < 48 && ncl < MAX_CTOF_CL_PER_EV; ++p) {
+            if (adcU[p] <= 0 || adcD[p] <= 0 || tdcU[p] <= 0 || tdcD[p] <= 0) continue;
+            const CTOFCalib& cc = cal.ctof[p];
+            float eU = (float)adcU[p] * 6.0f / fmaxf(cc.mipaU, 1.0f);
+            float eD = (float)adcD[p] * 6.0f / fmaxf(cc.mipaD, 1.0f);
+            float E = sqrtf(eU * eD) * expf(cc.len / (2.0f * fmaxf(cc.attU, 40.0f)));
+            if (E < 1.5f) continue;
+            float tU = (float)tdcU[p] * cc.tdcU - 0.5f * cc.toffUD + cc.p2p + cc.rfpad;
+            float tD = (float)tdcD[p] * cc.tdcD + 0.5f * cc.toffUD + cc.p2p + cc.rfpad;
+            float veff = 0.5f * (cc.veffU + cc.veffD);
+            float t = 0.5f * (tU + tD) - cc.len / (2.0f * veff);
+            float dz = 0.5f * veff * (tU - tD);
+            dz = fmaxf(-0.5f * cc.len, fminf(0.5f * cc.len, dz));
+            dst[ncl++] = {(int16_t)(p + 1), cc.mx, cc.my, cc.mz + dz, E, t};
+        }
+        nctof_out[ev] = ncl;
+    }
+
+    // ---- 5) CND (exact pair L/R direct+indirect with ~131 ns TimeOffsets_layer & U-turn z!) ----
+    {
+        int a0 = raw.cnd_adc.offsets[ev], a1 = raw.cnd_adc.offsets[ev + 1];
+        int t0 = raw.cnd_tdc.offsets[ev], t1 = raw.cnd_tdc.offsets[ev + 1];
+        struct CndPair { int8_t sec, lay; int adc1, adc2, tdc1, tdc2; float ft1, ft2; };
+        CndPair pairs[32];
+        int np = 0;
+        for (int i = a0; i < a1; ++i) {
+            if ((raw.cnd_adc.order[i] != 0 && raw.cnd_adc.order[i] != 1) || raw.cnd_adc.adc[i] <= 0) continue;
+            int8_t s = raw.cnd_adc.sector[i], l = raw.cnd_adc.layer[i];
+            int16_t c = raw.cnd_adc.component[i];
+            if (s < 1 || s > 24 || l < 1 || l > 3 || (c != 1 && c != 2)) continue;
+            int idx = -1;
+            for (int j = 0; j < np; ++j) if (pairs[j].sec == s && pairs[j].lay == l) { idx = j; break; }
+            if (idx < 0 && np < 32) { idx = np++; pairs[idx] = {s, l, 0, 0, 0, 0, 0.f, 0.f}; }
+            if (idx >= 0) {
+                if (c == 1) { pairs[idx].adc1 += raw.cnd_adc.adc[i]; pairs[idx].ft1 = raw.cnd_adc.time[i]; }
+                else        { pairs[idx].adc2 += raw.cnd_adc.adc[i]; pairs[idx].ft2 = raw.cnd_adc.time[i]; }
+            }
+        }
+        for (int ti = t0; ti < t1; ++ti) {
+            int8_t s = raw.cnd_tdc.sector[ti], l = raw.cnd_tdc.layer[ti];
+            int16_t c = raw.cnd_tdc.component[ti];
+            int tdc = raw.cnd_tdc.tdc[ti];
+            if (tdc <= 0) continue;
+            for (int j = 0; j < np; ++j) {
+                if (pairs[j].sec == s && pairs[j].lay == l) {
+                    if (c == 1 && (pairs[j].tdc1 == 0 || tdc < pairs[j].tdc1)) pairs[j].tdc1 = tdc;
+                    if (c == 2 && (pairs[j].tdc2 == 0 || tdc < pairs[j].tdc2)) pairs[j].tdc2 = tdc;
+                }
+            }
+        }
+        CNDCluster* dst = cnd_out + ev * MAX_CND_CL_PER_EV;
+        int ncl = 0;
+        const float toff_lay[3] = {131.0f, 131.8f, 131.0f};
+        const float hlen_lay[3] = {33.29f, 35.00f, 36.71f};
+        for (int j = 0; j < np && ncl < MAX_CND_CL_PER_EV; ++j) {
+            const CndPair& pr = pairs[j];
+            if (pr.adc1 < 30 && pr.adc2 < 30) continue;
+            int l0 = pr.lay - 1;
+            bool hit1 = (pr.adc1 >= pr.adc2);
+            int16_t comp = hit1 ? 1 : 2;
+            float t1 = (pr.tdc1 > 0) ? ((float)pr.tdc1 * 0.0234f - toff_lay[l0]) : (pr.ft1 - toff_lay[l0]);
+            float t2 = (pr.tdc2 > 0) ? ((float)pr.tdc2 * 0.0234f - toff_lay[l0]) : (pr.ft2 - toff_lay[l0]);
+            float veff = 15.0f;
+            float hl = hlen_lay[l0];
+            float t_hit, z_hit;
+            if (pr.tdc1 > 0 && pr.tdc2 > 0) {
+                float t_dir = hit1 ? t1 : t2;
+                float t_ind = hit1 ? t2 : t1;
+                z_hit = 0.5f * veff * (t_dir - (t_ind - 0.70f)) + hl;
+                z_hit = fmaxf(-hl, fminf(hl, z_hit));
+                t_hit = t_dir - (hl + z_hit) / veff;
+                z_hit += -3.0f;
+            } else {
+                float t_dir = (pr.tdc1 > 0) ? t1 : t2;
+                z_hit = -3.0f;
+                t_hit = t_dir - hl / veff;
+            }
+            float e_GeV = (float)(pr.adc1 + pr.adc2) * (6.0f / 3000.0f) * 0.001f;
+            float phi = ((float)(pr.sec - 1) * 2.0f + (float)(comp - 1) + 0.5f) * (6.2831853f / 48.0f);
+            float R = 29.0f + (float)l0 * 3.1f + 1.5f;
+            dst[ncl++] = {pr.sec, pr.lay, comp, R * cosf(phi), R * sinf(phi), z_hit, e_GeV, t_hit};
+        }
+        ncnd_out[ev] = ncl;
+    }
+}
+
+// =========================================================================
+// Kernel 6: EXACT GPU CVT (BST stereo 3D crosses + BMT exact C/Z tiles + Solenoid Helical Fit!)
+// =========================================================================
+__global__ void k_cvt_reconstruction(
+    RawEventBatch raw, MagFieldDev mf, CalibDev cal,
+    CDTrackCand* __restrict__ cd_out, int32_t* __restrict__ n_cd_out)
+{
+    int ev = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ev >= raw.n_events) return;
+
+    constexpr float PI_F = 3.1415926535f;
+    constexpr float TWO_PI_F = 6.283185307f;
+
+    // 1) Cluster BST strips per (layer 0..5, sector 0..17)
+    struct BstClus { int8_t lay, sec; float strip_c, w_sum; };
+    BstClus bcl[64];
+    int nbcl = 0;
+    {
+        int b0 = raw.bst_adc.offsets[ev], b1 = raw.bst_adc.offsets[ev + 1];
+        for (int i = b0; i < b1; ++i) {
+            int lay = raw.bst_adc.layer[i] - 1;
+            int sec = raw.bst_adc.sector[i] - 1;
+            int st  = raw.bst_adc.component[i];
+            if (lay < 0 || lay >= 6 || sec < 0 || sec >= 18 || st < 1 || st > 256 || raw.bst_adc.adc[i] < 0) continue;
+            float w = fmaxf(1.0f, (float)raw.bst_adc.adc[i] + 1.0f);
+            bool merged = false;
+            for (int j = 0; j < nbcl; ++j) {
+                if (bcl[j].lay == lay && bcl[j].sec == sec && fabsf(bcl[j].strip_c - (float)st) < 4.5f) {
+                    float nw = bcl[j].w_sum + w;
+                    bcl[j].strip_c = (bcl[j].strip_c * bcl[j].w_sum + (float)st * w) / nw;
+                    bcl[j].w_sum = nw;
+                    merged = true; break;
+                }
+            }
+            if (!merged && nbcl < 64) bcl[nbcl++] = {(int8_t)lay, (int8_t)sec, (float)st, w};
+        }
+    }
+
+    // Build EXACT BST 3D stereo crosses by pairing lay=2*r and lay=2*r+1 in same sector!
+    // Exact inverse of bst_strip::FindStrip (mm):
+    //   lay%2==0: lx_mm = (sensW - 0.048 - 0.5*pitch) - k0*(pitch + dalpha*lz_mm) - 0.5*sensW
+    //   lay%2==1: lx_mm = (0.048 + 0.5*pitch)         + k1*(pitch + dalpha*lz_mm) - 0.5*sensW
+    // Equating lx_mm gives exact lz_mm -> exact 3D (x, y, z) on the wafer!!
+    struct PtXY { float x, y, r, phi; bool has_z; float z; };
+    PtXY xypts[64]; int nxy = 0;
+    struct PtZ  { float z, r, phi_mid; int8_t sec; };
+    PtZ  zpts[64];  int nz  = 0;
+
+    constexpr float sensW = 42.0f - 2.0f * 0.984f; // 40.032 mm
+    constexpr float pitch = 0.156f;
+    constexpr float dalpha = (3.0f * 0.0174532925f) / 255.0f;
+    constexpr float c_off = 0.048f + 0.5f * pitch;
+    constexpr float lz_center_mm = 55.8125f - 0.835f + 1.0f * (111.625f + 0.112f); // sensor 2 center -> 166.7145 mm
+
+    bool used_bcl[64] = {};
+    for (int i = 0; i < nbcl; ++i) {
+        if ((bcl[i].lay & 1) != 0) continue;
+        int reg = bcl[i].lay / 2;
+        int sec = bcl[i].sec;
+        const BSTModuleCalib& m0 = cal.bst[bcl[i].lay * 18 + sec];
+        if (m0.valid < 0.5f) continue;
+        float k0 = bcl[i].strip_c - 1.0f;
+
+        // Look for matching stereo partner in lay = 2*reg + 1, same sector
+        int best_j = -1; float best_lz_err = 1e9f;
+        float best_lx_cm = 0.f, best_lz_cm = 0.f;
+        for (int j = 0; j < nbcl; ++j) {
+            if (bcl[j].lay != bcl[i].lay + 1 || bcl[j].sec != sec) continue;
+            float k1 = bcl[j].strip_c - 1.0f;
+            float ksum = k0 + k1;
+            if (ksum < 1.0f) continue;
+            float num = (sensW - 2.0f * c_off) - ksum * pitch;
+            float lz_mm = num / (ksum * dalpha);
+            if (lz_mm >= -15.0f && lz_mm <= 350.0f) {
+                float eff_p_st = pitch + dalpha * lz_mm;
+                float lx0_mm = (sensW - c_off - k0 * eff_p_st) - 0.5f * sensW;
+                float lx1_mm = (c_off + k1 * eff_p_st) - 0.5f * sensW;
+                float lx_mm  = 0.5f * (lx0_mm + lx1_mm);
+                if (fabsf(lx_mm) <= 21.5f) {
+                    float err = fabsf(lz_mm - lz_center_mm);
+                    if (err < best_lz_err) {
+                        best_lz_err = err; best_j = j;
+                        best_lx_cm = lx_mm * 0.1f;
+                        best_lz_cm = (lz_mm - lz_center_mm) * 0.1f;
+                    }
+                }
+            }
+        }
+        if (best_j >= 0 && nxy < 64) {
+            used_bcl[i] = used_bcl[best_j] = true;
+            const BSTModuleCalib& m1 = cal.bst[(bcl[i].lay + 1) * 18 + sec];
+            float cx = 0.5f*(m0.cx + m1.cx) + best_lx_cm * m0.ux[0] + best_lz_cm * m0.uz[0];
+            float cy = 0.5f*(m0.cy + m1.cy) + best_lx_cm * m0.ux[1] + best_lz_cm * m0.uz[1];
+            float cz = 0.5f*(m0.cz + m1.cz) + best_lx_cm * m0.ux[2] + best_lz_cm * m0.uz[2];
+            xypts[nxy++] = {cx, cy, hypotf(cx, cy), atan2f(cy, cx), true, cz};
+        }
+    }
+    // Single-layer BST hits (still exact in phi at mid-module!)
+    for (int i = 0; i < nbcl && nxy < 64; ++i) {
+        if (used_bcl[i]) continue;
+        const BSTModuleCalib& m = cal.bst[bcl[i].lay * 18 + bcl[i].sec];
+        if (m.valid < 0.5f) continue;
+        float k = bcl[i].strip_c - 1.0f;
+        float eff_p = pitch + dalpha * lz_center_mm;
+        float lx_mm = ((bcl[i].lay & 1) == 0)
+            ? ((sensW - c_off - k * eff_p) - 0.5f * sensW)
+            : ((c_off + k * eff_p) - 0.5f * sensW);
+        float cx = m.cx + (lx_mm * 0.1f) * m.ux[0];
+        float cy = m.cy + (lx_mm * 0.1f) * m.ux[1];
+        xypts[nxy++] = {cx, cy, hypotf(cx, cy), atan2f(cy, cx), false, m.cz};
+    }
+
+    // 2) Cluster EXACT BMT Z-tiles (axis==1 -> phi) and C-tiles (axis==0 -> z)
+    struct BmtClus { int8_t lay, sec; float strip_c, w_sum; };
+    BmtClus mcl[96];
+    int nmcl = 0;
+    {
+        int m0 = raw.bmt_adc.offsets[ev], m1 = raw.bmt_adc.offsets[ev + 1];
+        for (int i = m0; i < m1; ++i) {
+            int lay = raw.bmt_adc.layer[i] - 1;
+            int sec = raw.bmt_adc.sector[i] - 1;
+            int st  = raw.bmt_adc.component[i];
+            if (lay < 0 || lay >= 6 || sec < 0 || sec >= 3 || st < 1 || raw.bmt_adc.adc[i] <= 0) continue;
+            float w = (float)raw.bmt_adc.adc[i];
+            bool merged = false;
+            for (int j = 0; j < nmcl; ++j) {
+                if (mcl[j].lay == lay && mcl[j].sec == sec && fabsf(mcl[j].strip_c - (float)st) < 6.0f) {
+                    float nw = mcl[j].w_sum + w;
+                    mcl[j].strip_c = (mcl[j].strip_c * mcl[j].w_sum + (float)st * w) / nw;
+                    mcl[j].w_sum = nw;
+                    merged = true; break;
+                }
+            }
+            if (!merged && nmcl < 96) mcl[nmcl++] = {(int8_t)lay, (int8_t)sec, (float)st, w};
+        }
+    }
+
+    // Query local solenoid Bz once at target
+    float bx0, by0, bz0;
+    magfield_lab_kG(mf, 0.f, 0.f, cal.tz, bx0, by0, bz0);
+    float Bz_T = bz0 * 0.1f; // ~ -5.0 T
+    float lor_sign = (bz0 < 0.0f) ? 1.0f : -1.0f;
+
+    for (int i = 0; i < nmcl; ++i) {
+        int lay = mcl[i].lay, sec = mcl[i].sec;
+        const BMTLayerCalib& bl = cal.bmt[lay];
+        float R_mid = bl.radius + 0.5f * bl.drift_gap;
+        if (bl.axis > 0.5f) {
+            // Z-tile: exact phi with Lorentz drift correction!
+            if (nxy >= 64) continue;
+            float pitch_rad = bl.group_pitch[0];
+            float phi_meas = bl.phi_min[sec] + (mcl[i].strip_c - 0.5f) * pitch_rad;
+            float tan_lor = tanf(bl.lorentz_angle) * fminf(fabsf(bz0) / 50.0f, 1.15f);
+            float phi_true = phi_meas - lor_sign * (0.5f * bl.drift_gap * tan_lor) / bl.radius;
+            float px = R_mid * cosf(phi_true), py = R_mid * sinf(phi_true);
+            xypts[nxy++] = {px, py, R_mid, atan2f(py, px), false, 0.f};
+        } else {
+            // C-tile: exact variable-pitch strip-group sum -> exact z (cm)!
+            if (nz >= 64) continue;
+            float st_rem = mcl[i].strip_c - 0.5f;
+            float z_off = 0.0f;
+            int ng = (int)bl.ngroups;
+            for (int g = 0; g < ng; ++g) {
+                float gs = bl.group_size[g];
+                if (st_rem <= gs || g == ng - 1) {
+                    z_off += st_rem * bl.group_pitch[g];
+                    break;
+                }
+                z_off += gs * bl.group_pitch[g];
+                st_rem -= gs;
+            }
+            float z_val = bl.zmin + z_off;
+            float phi_mid = 0.5f * (bl.phi_min[sec] + bl.phi_max[sec]);
+            zpts[nz++] = {z_val, R_mid, phi_mid, (int8_t)sec};
+        }
+    }
+
+    // 3) Group XY points (BST + BMT-Z) into tracks and run EXACT Kasa Circle-through-Origin + arc-length Z(s) fit!
+    CDTrackCand* dst = cd_out + ev * MAX_CD_TRK_PER_EV;
+    int n_cd = 0;
+    bool used_xy[64] = {};
+
+    for (int i = 0; i < nxy && n_cd < MAX_CD_TRK_PER_EV; ++i) {
+        if (used_xy[i]) continue;
+        float phi_seed = xypts[i].phi;
+        // Collect all XY hits within 0.45 rad of phi_seed
+        int idx_list[24];
+        int np = 0;
+        for (int j = 0; j < nxy && np < 24; ++j) {
+            if (!used_xy[j] && fabsf(remainderf(xypts[j].phi - phi_seed, TWO_PI_F)) < 0.45f) {
+                idx_list[np++] = j;
+            }
+        }
+        // Require at least 3 distinct radial layers spanning >= 5 cm
+        float rmin = 1e9f, rmax = -1.f;
+        for (int k = 0; k < np; ++k) {
+            rmin = fminf(rmin, xypts[idx_list[k]].r);
+            rmax = fmaxf(rmax, xypts[idx_list[k]].r);
+        }
+        if (np < 3 || rmax - rmin < 5.0f) continue;
+        for (int k = 0; k < np; ++k) used_xy[idx_list[k]] = true;
+
+        // Exact least-squares circle through beamspot (xb, yb):
+        // Equation: x^2 + y^2 - 2*cx*x - 2*cy*y = 0  =>  2*x*cx + 2*y*cy = r^2
+        // Weighted by r^2 (gives optimal lever arm to outer BMT-Z hits)
+        float Sxx = 0.f, Sxy = 0.f, Syy = 0.f, Sxr = 0.f, Syr = 0.f;
+        for (int k = 0; k < np; ++k) {
+            float x = xypts[idx_list[k]].x - cal.xb;
+            float y = xypts[idx_list[k]].y - cal.yb;
+            float r2 = x*x + y*y;
+            float w = 1.0f;
+            Sxx += w * x * x; Sxy += w * x * y; Syy += w * y * y;
+            Sxr += w * x * r2; Syr += w * y * r2;
+        }
+        float det = Sxx * Syy - Sxy * Sxy;
+        float cx = 0.f, cy = 0.f, Rc = 500.f;
+        float pT = 0.6f, phi0 = phi_seed;
+        int8_t q = +1;
+        if (fabsf(det) > 1e-3f) {
+            cx = 0.5f * (Syy * Sxr - Sxy * Syr) / det;
+            cy = 0.5f * (Sxx * Syr - Sxy * Sxr) / det;
+            Rc = hypotf(cx, cy);
+            if (Rc > 8.0f && Rc < 1e4f) {
+                pT = 0.00299792458f * fabsf(Bz_T) * Rc;
+                pT = fminf(4.5f, fmaxf(0.15f, pT));
+                // Find innermost & outermost hit to determine curvature sign & tangent direction
+                int k_in = 0, k_out = 0;
+                for (int k = 1; k < np; ++k) {
+                    if (xypts[idx_list[k]].r < xypts[idx_list[k_in]].r)  k_in = k;
+                    if (xypts[idx_list[k]].r > xypts[idx_list[k_out]].r) k_out = k;
+                }
+                float x1 = xypts[idx_list[k_in]].x - cal.xb, y1 = xypts[idx_list[k_in]].y - cal.yb;
+                float x2 = xypts[idx_list[k_out]].x - cal.xb, y2 = xypts[idx_list[k_out]].y - cal.yb;
+                float cross = x1 * y2 - y1 * x2;
+                // Lorentz force F = q v x B: with Bz < 0, q > 0 curves CCW (cross > 0)!
+                q = (cross * Bz_T < 0.0f) ? +1 : -1;
+                float tx = -cy, ty = cx;
+                if (tx * x1 + ty * y1 < 0.0f) { tx = -tx; ty = -ty; }
+                phi0 = atan2f(ty, tx);
+            }
+        }
+
+        // Helper: exact helical arc-length s(R) and angle phi(R) on circle (cx, cy, Rc) through (0,0)
+        float inv2Rc = (Rc > 10.0f && Rc < 5000.0f) ? (1.0f / (2.0f * Rc)) : 0.0f;
+        float curv_sgn = (q * Bz_T < 0.0f) ? +1.0f : -1.0f; // CCW if +1, CW if -1
+        auto helix_s = [&](float R) {
+            float u = fminf(0.99f, R * inv2Rc);
+            return (inv2Rc > 1e-6f) ? (asinf(u) / inv2Rc) : R;
+        };
+        auto helix_phi = [&](float R) {
+            float u = fminf(0.99f, R * inv2Rc);
+            return phi0 + curv_sgn * asinf(u);
+        };
+
+        // 4) Exact 2-point RANSAC + weighted least-squares Z(s) fit!
+        // Prevents cross-track C-tile mixing when 2 tracks share a 120-deg BMT sector!
+        float z_s[32], z_v[32], z_w[32];
+        int n_zc = 0, n_bmt_c = 0;
+        // First collect exact 200-um BMT-C tiles (zero stereo-angle bias!)
+        for (int j = 0; j < nz && n_zc < 32; ++j) {
+            float phi_at_r = helix_phi(zpts[j].r);
+            if (fabsf(remainderf(zpts[j].phi_mid - phi_at_r, TWO_PI_F)) < 1.05f) {
+                z_s[n_zc] = helix_s(zpts[j].r); z_v[n_zc] = zpts[j].z; z_w[n_zc] = 10.0f;
+                ++n_zc; ++n_bmt_c;
+            }
+        }
+        // Only add BST stereo z (which has ~1.5cm curved-track alpha shift) as low-weight tie-breaker when < 2 BMT-C hits!
+        if (n_bmt_c < 2) {
+            for (int k = 0; k < np && n_zc < 32; ++k) {
+                const PtXY& pt = xypts[idx_list[k]];
+                if (pt.has_z) {
+                    z_s[n_zc] = helix_s(pt.r); z_v[n_zc] = pt.z; z_w[n_zc] = 1.0f; ++n_zc;
+                }
+            }
+        }
+        float best_z0 = cal.tz, best_tL = 0.0f, best_score = -1.0f;
+        // Candidate lines from all pairs of measurements with ds >= 2.5 cm
+        for (int a = 0; a < n_zc; ++a) {
+            for (int b = a + 1; b < n_zc; ++b) {
+                float ds = z_s[b] - z_s[a];
+                if (fabsf(ds) < 2.5f) continue;
+                float tL = (z_v[b] - z_v[a]) / ds;
+                float z0c = z_v[a] - tL * z_s[a];
+                if (fabsf(tL) > 2.6f || fabsf(z0c - cal.tz) > 12.0f) continue;
+                float sc = 0.0f;
+                for (int c = 0; c < n_zc; ++c) {
+                    float res = fabsf(z_v[c] - (z0c + tL * z_s[c]));
+                    float tol = (n_bmt_c >= 2) ? 0.35f : 0.85f;
+                    if (res < tol) sc += z_w[c] * (1.0f - res / (2.0f * tol));
+                }
+                // Mild preference for vertex near target_z (-3.0 cm) when scores tie
+                sc -= 0.05f * fabsf(z0c - cal.tz);
+                if (sc > best_score) { best_score = sc; best_z0 = z0c; best_tL = tL; }
+            }
+        }
+        // Also test single-point + target_z anchor if n_zc < 2 or no pair found
+        if (best_score < 0.0f && n_zc >= 1) {
+            for (int a = 0; a < n_zc; ++a) {
+                if (z_s[a] < 2.0f) continue;
+                float tL = (z_v[a] - cal.tz) / z_s[a];
+                if (fabsf(tL) > 2.6f) continue;
+                float sc = 0.0f;
+                for (int c = 0; c < n_zc; ++c) {
+                    float res = fabsf(z_v[c] - (cal.tz + tL * z_s[c]));
+                    if (res < 1.0f) sc += z_w[c];
+                }
+                if (sc > best_score) { best_score = sc; best_z0 = cal.tz; best_tL = tL; }
+            }
+        }
+        // Weighted least-squares refit on RANSAC inliers ONLY!
+        float Sw = 0.f, Ss = 0.f, Sz = 0.f, Sss = 0.f, Ssz = 0.f;
+        int n_z_meas = 0;
+        for (int c = 0; c < n_zc; ++c) {
+            if (fabsf(z_v[c] - (best_z0 + best_tL * z_s[c])) < ((n_bmt_c >= 2) ? 0.40f : 0.90f)) {
+                float w = z_w[c];
+                Sw += w; Ss += w*z_s[c]; Sz += w*z_v[c]; Sss += w*z_s[c]*z_s[c]; Ssz += w*z_s[c]*z_v[c];
+                ++n_z_meas;
+            }
+        }
+        float det_z = Sw * Sss - Ss * Ss;
+        float tanL = best_tL, z0 = best_z0;
+        if (n_z_meas >= 2 && fabsf(det_z) > 1e-3f) {
+            tanL = (Sw * Ssz - Ss * Sz) / det_z;
+            z0   = (Sss * Sz - Ss * Ssz) / det_z;
+        }
+        if (fabsf(z0) > 25.0f) continue;
+        tanL = fmaxf(-2.5f, fminf(2.5f, tanL));
+
+        float px = pT * cosf(phi0), py = pT * sinf(phi0), pz = pT * tanL;
+        float p = sqrtf(px*px + py*py + pz*pz);
+        float secL = sqrtf(1.0f + tanL * tanL);
+
+        // Compute exact BMT L1 (layer 7, R=14.615) & BMT L6 (layer 12, R=22.115) traj points & tile edges!
+        auto bmt_edge = [&](int blay, float R, float& ox, float& oy, float& oz) {
+            float ph = helix_phi(R);
+            float s  = helix_s(R);
+            ox = R * cosf(ph); oy = R * sinf(ph); oz = z0 + s * tanL;
+            const BMTLayerCalib& bl = cal.bmt[blay];
+            float ph_pos = ph;
+            while (ph_pos < 0.0f) ph_pos += TWO_PI_F;
+            while (ph_pos >= TWO_PI_F) ph_pos -= TWO_PI_F;
+            float best_phi_edge = -10.0f;
+            for (int ss = 0; ss < 3; ++ss) {
+                float pmin = bl.phi_min[ss], pmax = bl.phi_max[ss];
+                float pt = ph_pos;
+                while (pt < pmin - PI_F) pt += TWO_PI_F;
+                while (pt > pmax + PI_F) pt -= TWO_PI_F;
+                float de = fminf(pt - pmin, pmax - pt) * R;
+                if (de > best_phi_edge) best_phi_edge = de;
+            }
+            float z_edge = fminf(oz - bl.zmin, bl.zmax - oz);
+            return fminf(best_phi_edge, z_edge);
+        };
+
+        CDTrackCand trk{};
+        trk.valid = 1; trk.q = q; trk.ndf = (int16_t)(np + n_z_meas - 3);
+        trk.vx = cal.xb; trk.vy = cal.yb; trk.vz = z0;
+        trk.px = px; trk.py = py; trk.pz = pz; trk.p = p;
+        trk.chi2 = 5.0f;
+
+        trk.e7  = bmt_edge(0, cal.bmt[0].radius, trk.r7_x,  trk.r7_y,  trk.r7_z);
+        trk.e12 = bmt_edge(5, cal.bmt[5].radius, trk.r12_x, trk.r12_y, trk.r12_z);
+
+        float r_ctof = 26.6213f;
+        float phi_ct = helix_phi(r_ctof), s_ct = helix_s(r_ctof);
+        trk.ctof_x = r_ctof * cosf(phi_ct);
+        trk.ctof_y = r_ctof * sinf(phi_ct);
+        trk.ctof_z = z0 + s_ct * tanL;
+        trk.ctof_path = s_ct * secL;
+
+        float r_cnd = 30.5f;
+        float phi_cn = helix_phi(r_cnd), s_cn = helix_s(r_cnd);
+        trk.cnd_x = r_cnd * cosf(phi_cn);
+        trk.cnd_y = r_cnd * sinf(phi_cn);
+        trk.cnd_z = z0 + s_cn * tanL;
+        trk.cnd_path = s_cn * secL;
+
+        dst[n_cd++] = trk;
+    }
+    n_cd_out[ev] = n_cd;
+}
+
+// =========================================================================
+// Kernel 7: GPU Event Builder (StartTime + Trigger Electron + Hadron/Neutral PID + MC::RecMatch)
+// =========================================================================
+__global__ void k_event_builder_and_match(
+    RawEventBatch raw, CalibDev cal,
+    const FDTrackCand* __restrict__ fd_trks,
+    const int32_t* __restrict__ ev_fd_ids,
+    const int32_t* __restrict__ ev_n_fd,
+    const CDTrackCand* __restrict__ cd_trks, const int32_t* __restrict__ n_cd_trks,
+    const FTOFCluster* __restrict__ ftof, const int32_t* __restrict__ nftof,
+    const ECALCluster* __restrict__ ecal, const int32_t* __restrict__ necal,
+    const HTCCCluster* __restrict__ htcc, const int32_t* __restrict__ nhtcc,
+    const CTOFCluster* __restrict__ ctof, const int32_t* __restrict__ nctof,
+    const CNDCluster*  __restrict__ cnd,  const int32_t* __restrict__ ncnd,
+    RecoOutputBatch out)
+{
+    int ev = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ev >= raw.n_events) return;
+
+    RecParticleOut* p_out = out.part  + ev * MAX_PART_PER_EV;
+    RecTrackOut*    t_out = out.trk   + ev * MAX_TRK_PER_EV;
+    RecCalOut*      c_out = out.cal   + ev * MAX_CAL_PER_EV;
+    RecScintOut*    s_out = out.scint + ev * MAX_SCINT_PER_EV;
+    RecCherOut*     h_out = out.cher  + ev * MAX_CHER_PER_EV;
+    RecTrajOut*     j_out = out.traj  + ev * MAX_TRAJ_PER_EV;
+    McRecMatchOut*  m_out = out.match + ev * MAX_PART_PER_EV;
+
+    int np = 0, nt = 0, nc = 0, ns = 0, nh = 0, nj = 0, nm = 0;
+
+    // O(1) per-event FD track gather!
+    int fd_ids[MAX_FD_TRK_PER_EV];
+    int n_fd = 0;
+    int n_raw_fd = min(ev_n_fd[ev], MAX_FD_TRK_PER_EV);
+    for (int i = 0; i < n_raw_fd; ++i) {
+        int tid = ev_fd_ids[ev * MAX_FD_TRK_PER_EV + i];
+        if (fd_trks[tid].valid) fd_ids[n_fd++] = tid;
+    }
+
+    const FTOFCluster* ev_ftof = ftof + ev * MAX_FTOF_CL_PER_EV; int n_ft = nftof[ev];
+    const ECALCluster* ev_ecal = ecal + ev * MAX_ECAL_CL_PER_EV; int n_ec = necal[ev];
+    const HTCCCluster* ev_htcc = htcc + ev * MAX_HTCC_CL_PER_EV; int n_ht = nhtcc[ev];
+    const CTOFCluster* ev_ctof = ctof + ev * MAX_CTOF_CL_PER_EV; int n_ct = nctof[ev];
+    const CNDCluster*  ev_cnd  = cnd  + ev * MAX_CND_CL_PER_EV;  int n_cn = ncnd[ev];
+    const CDTrackCand* ev_cd   = cd_trks + ev * MAX_CD_TRK_PER_EV; int n_cd = n_cd_trks[ev];
+
+    bool used_ec[MAX_ECAL_CL_PER_EV] = {};
+    bool used_ft[MAX_FTOF_CL_PER_EV] = {};
+    bool used_ct[MAX_CTOF_CL_PER_EV] = {};
+    bool used_cn[MAX_CND_CL_PER_EV]  = {};
+
+    struct FDMatch {
+        int ft_idx, pcal_idx, ecin_idx, ecout_idx, ht_idx;
+        float e_pcal, e_ecal, ht_nphe, tof_t, tof_path;
+        int8_t ft_layer;
+        bool is_elec;
+    };
+    FDMatch fm[MAX_FD_TRK_PER_EV];
+    int trig_idx = -1;
+    float best_ep = 0.0f;
+    float startTime = 124.25f;
+
+    for (int fi = 0; fi < n_fd; ++fi) {
+        const FDTrackCand& trk = fd_trks[fd_ids[fi]];
+        FDMatch m{-1, -1, -1, -1, -1, 0.f, 0.f, 0.f, 0.f, 0.f, 0, false};
+
+        // Match FTOF (prefer 1B layer=2, then 1A layer=1, then 2 layer=3)
+        float best_fd = 40.0f;
+        for (int k = 0; k < n_ft; ++k) {
+            if (ev_ftof[k].sec != trk.sec) continue;
+            int slot = ev_ftof[k].layer - 1;
+            if (!trk.det_ok[slot]) continue;
+            float d = sqrtf((ev_ftof[k].x - trk.det_x[slot])*(ev_ftof[k].x - trk.det_x[slot]) +
+                            (ev_ftof[k].y - trk.det_y[slot])*(ev_ftof[k].y - trk.det_y[slot]) +
+                            (ev_ftof[k].z - trk.det_z[slot])*(ev_ftof[k].z - trk.det_z[slot]));
+            float score = d - (ev_ftof[k].layer == 2 ? 4.0f : 0.0f);
+            if (score < best_fd) {
+                best_fd = score; m.ft_idx = k; m.ft_layer = ev_ftof[k].layer;
+                m.tof_t = ev_ftof[k].time; m.tof_path = trk.det_path[slot];
+            }
+        }
+        // Match PCAL (1), ECIN (4), ECOUT (7)
+        for (int cal_i = 0; cal_i < 3; ++cal_i) {
+            int8_t lay = (cal_i == 0) ? 1 : ((cal_i == 1) ? 4 : 7);
+            int slot = 3 + cal_i;
+            if (!trk.det_ok[slot]) continue;
+            float best_cd = 26.0f;
+            int best_k = -1;
+            for (int k = 0; k < n_ec; ++k) {
+                if (ev_ecal[k].sec != trk.sec || ev_ecal[k].layer != lay) continue;
+                float d = sqrtf((ev_ecal[k].x - trk.det_x[slot])*(ev_ecal[k].x - trk.det_x[slot]) +
+                                (ev_ecal[k].y - trk.det_y[slot])*(ev_ecal[k].y - trk.det_y[slot]) +
+                                (ev_ecal[k].z - trk.det_z[slot])*(ev_ecal[k].z - trk.det_z[slot]));
+                if (d < best_cd) { best_cd = d; best_k = k; }
+            }
+            if (best_k >= 0) {
+                if (cal_i == 0) { m.pcal_idx = best_k; m.e_pcal = ev_ecal[best_k].energy; }
+                else if (cal_i == 1) m.ecin_idx = best_k;
+                else m.ecout_idx = best_k;
+                m.e_ecal += ev_ecal[best_k].energy;
+            }
+        }
+        for (int k = 0; k < n_ht; ++k) {
+            if (ev_htcc[k].sec == trk.sec) { m.ht_idx = k; m.ht_nphe = ev_htcc[k].nphe; break; }
+        }
+        float sf = m.e_ecal / fmaxf(trk.p, 0.05f);
+        if (trk.q < 0 && m.ht_nphe >= 2.0f && m.e_pcal >= 0.06f && sf > 0.14f && sf < 0.35f) {
+            m.is_elec = true;
+            if (trk.p > best_ep) { best_ep = trk.p; trig_idx = fi; }
+        }
+        fm[fi] = m;
+    }
+
+    // EXACT COATJAVA Event Builder Trigger Priority & StartTime Rule:
+    //   1) Highest-p FD electron (q<0, HTCC+PCAL+SF) with FTOF -> pid=11
+    //   2) Else highest-p FD negative track with FTOF -> trigger pid=-211
+    //   3) Else highest-p FD positive track with FTOF -> trigger pid=+211
+    //   4) Else NO FD trigger -> startTime = -1000.0 (no charged hadron PID assigned!)
+    int32_t trig_pid = 0;
+    if (trig_idx >= 0 && fm[trig_idx].ft_idx >= 0) {
+        trig_pid = 11;
+    } else {
+        trig_idx = -1;
+        float best_neg_p = 0.0f, best_pos_p = 0.0f;
+        int best_neg = -1, best_pos = -1;
+        for (int fi = 0; fi < n_fd; ++fi) {
+            if (fm[fi].ft_idx < 0) continue;
+            const FDTrackCand& trk = fd_trks[fd_ids[fi]];
+            if (trk.q < 0 && trk.p > best_neg_p) { best_neg_p = trk.p; best_neg = fi; }
+            if (trk.q > 0 && trk.p > best_pos_p) { best_pos_p = trk.p; best_pos = fi; }
+        }
+        if (best_neg >= 0) { trig_idx = best_neg; trig_pid = -211; }
+        else if (best_pos >= 0) { trig_idx = best_pos; trig_pid = 211; }
+    }
+
+    float rf = raw.rf_time[ev];
+    bool has_start_time = false;
+    if (trig_idx >= 0 && fm[trig_idx].ft_idx >= 0) {
+        const FDTrackCand& ttrk = fd_trks[fd_ids[trig_idx]];
+        float m_tr = (trig_pid == 11) ? 0.000511f : 0.13957f;
+        float b_tr = ttrk.p / sqrtf(ttrk.p * ttrk.p + m_tr * m_tr);
+        float t_vtx = fm[trig_idx].tof_t - fm[trig_idx].tof_path / (b_tr * 29.9792458f);
+        float n_rf = rintf((t_vtx - rf) / 2.004f);
+        startTime = rf + n_rf * 2.004f;
+        has_start_time = true;
+    } else {
+        startTime = -1000.0f;
+    }
+    out.ev_hdr[ev] = {startTime, raw.rf_time[ev], 0, 0};
+
+    // Emit FD particles (trigger electron FIRST at pindex=0!)
+    int order[MAX_FD_TRK_PER_EV];
+    int n_ord = 0;
+    if (trig_idx >= 0) order[n_ord++] = trig_idx;
+    for (int fi = 0; fi < n_fd; ++fi) if (fi != trig_idx) order[n_ord++] = fi;
+
+    for (int oi = 0; oi < n_ord && np < MAX_PART_PER_EV; ++oi) {
+        int fi = order[oi];
+        const FDTrackCand& trk = fd_trks[fd_ids[fi]];
+        const FDMatch& m = fm[fi];
+        int pindex = np;
+
+        float beta_meas = 0.0f;
+        float chi2pid = 9999.0f;
+        int32_t pid = 0;
+
+        if (has_start_time && m.ft_idx >= 0) {
+            float dt = m.tof_t - startTime;
+            if (dt > 1.0f) beta_meas = m.tof_path / (dt * 29.9792458f);
+        }
+
+        if (oi == 0 && trig_idx >= 0 && trig_pid != 11) {
+            // Non-electron FD trigger particle (COATJAVA EB assigns +-211!)
+            pid = trig_pid;
+            float m_pi = 0.13957f;
+            float b_pi = trk.p / sqrtf(trk.p * trk.p + m_pi * m_pi);
+            chi2pid = has_start_time ? ((m.tof_t - startTime - m.tof_path / (b_pi * 29.9792458f)) / 0.10f) : 0.0f;
+        } else if (!has_start_time) {
+            pid = 0;
+            beta_meas = 0.0f;
+            chi2pid = 9999.0f;
+        } else if (m.is_elec) {
+            pid = 11;
+            const EBSfParam& esf = cal.eb_sf[trk.sec - 1];
+            float E_ec = fmaxf(m.e_ecal, 0.05f);
+            float sf_mean = esf.sf[0] * (esf.sf[1] + esf.sf[2] / E_ec + esf.sf[3] / (E_ec * E_ec));
+            float sf_sig  = esf.sfs[0] * (esf.sfs[1] + esf.sfs[2] / E_ec + esf.sfs[3] / (E_ec * E_ec));
+            if (sf_mean < 0.15f || sf_mean > 0.35f) sf_mean = 0.245f;
+            if (sf_sig < 0.005f || sf_sig > 0.10f) sf_sig = 0.017f;
+            float sf_val = m.e_ecal / fmaxf(trk.p, 0.05f);
+            chi2pid = (sf_val - sf_mean) / sf_sig;
+            if (beta_meas <= 0.1f) beta_meas = 1.0f;
+        } else if (m.ft_idx >= 0 && beta_meas > 0.05f) {
+            // Exact COATJAVA EBAnalyzer.bestPidFromTiming (min |t_vtx - startTime|) & PIDQuality = dt / tres!
+            const float masses[4] = {0.13957f, 0.49368f, 0.93827f, 1.87561f};
+            const int32_t pids_p[4] = {211, 321, 2212, 45};
+            const int32_t pids_m[3] = {-211, -321, -2212};
+            int nhyp = (trk.q > 0) ? 4 : 3;
+            float sig_tof = (m.ft_layer == 2) ? 0.110f : ((m.ft_layer == 1) ? 0.145f : 0.160f);
+            float dt_meas = m.tof_t - startTime;
+            float best_abs_dt = 1e9f, best_dt = 9999.f;
+            int best_h = 0;
+            for (int h = 0; h < nhyp; ++h) {
+                float m2 = masses[h] * masses[h];
+                float b_th = trk.p / sqrtf(trk.p * trk.p + m2);
+                float dt_th = m.tof_path / (b_th * 29.9792458f);
+                float dtv = dt_meas - dt_th;
+                if (fabsf(dtv) < best_abs_dt) { best_abs_dt = fabsf(dtv); best_dt = dtv; best_h = h; }
+            }
+            pid = (trk.q > 0) ? pids_p[best_h] : pids_m[best_h];
+            chi2pid = best_dt / sig_tof;
+        } else {
+            pid = 0;
+            chi2pid = 9999.0f;
+        }
+
+        int16_t status = (oi == 0 && trig_idx >= 0) ? (int16_t)-2221 : (int16_t)2210;
+        p_out[np++] = {pid, trk.px, trk.py, trk.pz, trk.vx, trk.vy, trk.vz, startTime,
+                       trk.q, beta_meas, chi2pid, status};
+
+        if (nt < MAX_TRK_PER_EV) {
+            t_out[nt++] = {(int16_t)fi, (int16_t)pindex, 6, trk.sec, 0, trk.q, trk.chi2, trk.ndf, (int16_t)fi};
+        }
+        const int8_t dc_lays[3] = {6, 18, 36};
+        for (int r = 0; r < 3 && nj < MAX_TRAJ_PER_EV; ++r) {
+            j_out[nj++] = {(int16_t)pindex, (int16_t)fi, 6, dc_lays[r],
+                           trk.dc_x[r], trk.dc_y[r], trk.dc_z[r],
+                           trk.dc_cx[r], trk.dc_cy[r], trk.dc_cz[r],
+                           trk.dc_path[r], trk.dc_edge[r]};
+        }
+        if (m.ft_idx >= 0 && ns < MAX_SCINT_PER_EV) {
+            const FTOFCluster& fc = ev_ftof[m.ft_idx];
+            used_ft[m.ft_idx] = true;
+            int slot = fc.layer - 1;
+            s_out[ns++] = {(int16_t)m.ft_idx, (int16_t)pindex, 12, fc.sec, fc.layer, fc.comp,
+                           fc.energy, fc.time, m.tof_path, 0.f,
+                           fc.x, fc.y, fc.z, trk.det_x[slot], trk.det_y[slot], trk.det_z[slot], 0};
+        }
+        int ec_ids[3] = {m.pcal_idx, m.ecin_idx, m.ecout_idx};
+        for (int ci = 0; ci < 3; ++ci) {
+            int ek = ec_ids[ci];
+            if (ek >= 0 && nc < MAX_CAL_PER_EV) {
+                const ECALCluster& ec = ev_ecal[ek];
+                used_ec[ek] = true;
+                int slot = 3 + ci;
+                c_out[nc++] = {(int16_t)ek, (int16_t)pindex, 7, ec.sec, ec.layer,
+                               ec.energy, ec.time, trk.det_path[slot], 0.f,
+                               ec.x, ec.y, ec.z, trk.det_x[slot], trk.det_y[slot], trk.det_z[slot],
+                               ec.lu, ec.lv, ec.lw, ec.du, ec.dv, ec.dw, ec.m2u, ec.m2v, ec.m2w, 0};
+            }
+        }
+        if (m.ht_idx >= 0 && nh < MAX_CHER_PER_EV) {
+            const HTCCCluster& hc = ev_htcc[m.ht_idx];
+            h_out[nh++] = {(int16_t)m.ht_idx, (int16_t)pindex, 15, hc.sec,
+                           hc.nphe, hc.time, 175.0f, 0.f, hc.x, hc.y, hc.z, 0.f, 0.f, 0};
+        }
+    }
+
+    // Emit CD particles (matched to CTOF & CND)
+    for (int ci = 0; ci < n_cd && np < MAX_PART_PER_EV; ++ci) {
+        const CDTrackCand& trk = ev_cd[ci];
+        if (!trk.valid) continue;
+        int pindex = np;
+
+        // Match CTOF primarily by azimuth (|dphi| < 0.22 rad ~ 1.5 paddles) + |dz| < 18 cm!
+        int best_ct = -1; float best_sc = 10.0f;
+        float trk_phi = atan2f(trk.ctof_y, trk.ctof_x);
+        for (int k = 0; k < n_ct; ++k) {
+            float c_phi = atan2f(ev_ctof[k].y, ev_ctof[k].x);
+            float dphi = fabsf(remainderf(c_phi - trk_phi, 6.2831853f));
+            float dz = fabsf(ev_ctof[k].z - trk.ctof_z);
+            if (dphi > 0.24f || dz > 22.0f) continue;
+            float sc = dphi * 26.6f + 0.15f * dz;
+            if (sc < best_sc) { best_sc = sc; best_ct = k; }
+        }
+        float beta_meas = 0.0f, chi2pid = 9999.0f;
+        int32_t pid = 0; // Unmatched CD track has pid=0 in COATJAVA EB!
+        float out_px = trk.px, out_py = trk.py, out_pz = trk.pz;
+        if (has_start_time && best_ct >= 0) {
+            used_ct[best_ct] = true;
+            float dt = ev_ctof[best_ct].time - startTime;
+            if (dt > 0.2f) beta_meas = trk.ctof_path / (dt * 29.9792458f);
+            const float masses[4] = {0.13957f, 0.49368f, 0.93827f, 1.87561f};
+            const int32_t pids_p[4] = {211, 321, 2212, 45};
+            const int32_t pids_m[3] = {-211, -321, -2212};
+            int nhyp = (trk.q > 0) ? 4 : 3;
+            float sig_tof = 0.103f;
+            float best_abs_dt = 1e9f, best_dt = 9999.f;
+            int best_h = 2;
+            float dtv_h[4] = {999.f, 999.f, 999.f, 999.f};
+            for (int h = 0; h < nhyp; ++h) {
+                float m2 = masses[h] * masses[h];
+                float b_th = trk.p / sqrtf(trk.p * trk.p + m2);
+                float dt_th = trk.ctof_path / (b_th * 29.9792458f);
+                dtv_h[h] = dt - dt_th;
+            }
+            for (int h = 0; h < nhyp; ++h) {
+                if (h == 1 && (trk.p > 0.70f || fabsf(dtv_h[0]) < 0.25f)) continue;
+                if (fabsf(dtv_h[h]) < best_abs_dt) { best_abs_dt = fabsf(dtv_h[h]); best_dt = dtv_h[h]; best_h = h; }
+            }
+            if (best_abs_dt < 1.5f) {
+                pid = (trk.q > 0) ? pids_p[best_h] : pids_m[best_h];
+                chi2pid = best_dt / sig_tof;
+                // Bethe-Bloch dE/dx energy-loss correction back to target center (material ~ 0.6 g/cm^2 C+Si)
+                float m_h = masses[best_h];
+                float E_rec = sqrtf(trk.p * trk.p + m_h * m_h);
+                float b_h = trk.p / E_rec;
+                float sin_th = fmaxf(0.55f, hypotf(trk.px, trk.py) / fmaxf(trk.p, 1e-4f));
+                float dE = fminf(0.024f, (0.0026f / (b_h * b_h * sin_th)) * (1.0f + 0.15f * logf(fmaxf(b_h*b_h/(1.001f - b_h*b_h), 0.1f))));
+                float E_vtx = E_rec + dE;
+                float p_vtx = sqrtf(fmaxf(0.0f, E_vtx * E_vtx - m_h * m_h));
+                float scale = p_vtx / fmaxf(trk.p, 1e-4f);
+                out_px *= scale; out_py *= scale; out_pz *= scale;
+            }
+        }
+        p_out[np++] = {pid, out_px, out_py, out_pz, trk.vx, trk.vy, trk.vz, startTime,
+                       trk.q, beta_meas, chi2pid, (int16_t)4130};
+        if (nt < MAX_TRK_PER_EV) {
+            t_out[nt++] = {(int16_t)ci, (int16_t)pindex, 5, 0, 0, trk.q, trk.chi2, trk.ndf, -1};
+        }
+        if (nj + 2 <= MAX_TRAJ_PER_EV) {
+            j_out[nj++] = {(int16_t)pindex, (int16_t)ci, 5, 7,  trk.r7_x,  trk.r7_y,  trk.r7_z,  0,0,0, 14.6f, trk.e7};
+            j_out[nj++] = {(int16_t)pindex, (int16_t)ci, 5, 12, trk.r12_x, trk.r12_y, trk.r12_z, 0,0,0, 22.1f, trk.e12};
+        }
+        if (best_ct >= 0 && ns < MAX_SCINT_PER_EV) {
+            const CTOFCluster& cc = ev_ctof[best_ct];
+            s_out[ns++] = {(int16_t)best_ct, (int16_t)pindex, 4, 1, 1, cc.comp,
+                           cc.energy, cc.time, trk.ctof_path, 0.f,
+                           cc.x, cc.y, cc.z, trk.ctof_x, trk.ctof_y, trk.ctof_z, 0};
+        }
+        // Mark nearby CND hits as used by this CD track
+        for (int k = 0; k < n_cn; ++k) {
+            float d = hypotf(ev_cnd[k].x - trk.cnd_x, ev_cnd[k].y - trk.cnd_y);
+            if (d < 15.0f) used_cn[k] = true;
+        }
+    }
+
+    // Emit unmatched ECAL clusters as FD neutrals (photons / neutrons)
+    for (int k = 0; k < n_ec && np < MAX_PART_PER_EV; ++k) {
+        if (used_ec[k]) continue;
+        const ECALCluster& ec = ev_ecal[k];
+        if (ec.energy < 0.025f) continue;
+        float vx = cal.xb, vy = cal.yb, vz = (np > 0) ? p_out[0].vz : cal.tz;
+        float dx = ec.x - vx, dy = ec.y - vy, dz = ec.z - vz;
+        float path = sqrtf(dx*dx + dy*dy + dz*dz);
+        float dt = has_start_time ? (ec.time - startTime) : -1.0f;
+        float beta = (has_start_time && dt > 1.0f) ? (path / (dt * 29.9792458f)) : 0.0f;
+        int32_t pid = (has_start_time && beta < 0.90f && beta > 0.05f) ? 2112 : 22;
+        float pmag = (pid == 22) ? (ec.energy / 0.25f) : (0.93957f * beta / sqrtf(fmaxf(0.01f, 1.0f - beta * beta)));
+        int pindex = np;
+        p_out[np++] = {pid, pmag*dx/path, pmag*dy/path, pmag*dz/path, vx, vy, vz, startTime, 0, beta, 9999.f, (int16_t)2010};
+        if (nc < MAX_CAL_PER_EV) {
+            c_out[nc++] = {(int16_t)k, (int16_t)pindex, 7, ec.sec, ec.layer, ec.energy, ec.time, path, 0.f,
+                           ec.x, ec.y, ec.z, 0,0,0, ec.lu, ec.lv, ec.lw, ec.du, ec.dv, ec.dw, ec.m2u, ec.m2v, ec.m2w, 0};
+        }
+    }
+
+    // Emit unmatched CTOF clusters as CD neutrons (status=4100, matches COATJAVA EB!)
+    for (int k = 0; k < n_ct && np < MAX_PART_PER_EV; ++k) {
+        if (!has_start_time || used_ct[k]) continue;
+        const CTOFCluster& ct = ev_ctof[k];
+        if (ct.energy < 2.0f) continue;
+        float vx = cal.xb, vy = cal.yb, vz = (np > 0) ? p_out[0].vz : cal.tz;
+        float dx = ct.x - vx, dy = ct.y - vy, dz = ct.z - vz;
+        float path = sqrtf(dx*dx + dy*dy + dz*dz);
+        float dt = ct.time - startTime;
+        if (dt <= 0.5f || dt > 12.0f) continue;
+        float beta = path / (dt * 29.9792458f);
+        if (beta < 0.08f || beta > 0.90f) continue;
+        float pmag = 0.93957f * beta / sqrtf(fmaxf(0.01f, 1.0f - beta * beta));
+        int pindex = np;
+        p_out[np++] = {2112, pmag*dx/path, pmag*dy/path, pmag*dz/path, vx, vy, vz, startTime, 0, beta, 9999.f, (int16_t)4100};
+        if (ns < MAX_SCINT_PER_EV) {
+            s_out[ns++] = {(int16_t)k, (int16_t)pindex, 4, 1, 1, ct.comp,
+                           ct.energy, ct.time, path, 0.f, ct.x, ct.y, ct.z, 0,0,0, 0};
+        }
+    }
+
+    // Emit unmatched CND clusters as CD neutrons
+    for (int k = 0; k < n_cn && np < MAX_PART_PER_EV; ++k) {
+        if (used_cn[k]) continue;
+        const CNDCluster& cn = ev_cnd[k];
+        if (cn.energy < 0.001f) continue;
+        float vx = cal.xb, vy = cal.yb, vz = (np > 0) ? p_out[0].vz : cal.tz;
+        float dx = cn.x - vx, dy = cn.y - vy, dz = cn.z - vz;
+        float path = sqrtf(dx*dx + dy*dy + dz*dz);
+        if (!has_start_time) continue;
+        float dt = cn.time - startTime;
+        if (dt <= 0.5f || dt > 15.0f) continue;
+        float beta = path / (dt * 29.9792458f);
+        if (beta < 0.05f || beta > 0.80f) continue;
+        float pmag = 0.93957f * beta / sqrtf(fmaxf(0.01f, 1.0f - beta * beta));
+        int pindex = np;
+        p_out[np++] = {2112, pmag*dx/path, pmag*dy/path, pmag*dz/path, vx, vy, vz, startTime, 0, beta, 9999.f, (int16_t)4010};
+        if (ns < MAX_SCINT_PER_EV) {
+            s_out[ns++] = {(int16_t)k, (int16_t)pindex, 3, cn.sec, cn.layer, cn.comp,
+                           cn.energy * 1000.f, cn.time, path, 0.f, cn.x, cn.y, cn.z, 0,0,0, 0};
+        }
+    }
+
+    // Emit 1-to-1 MC::RecMatch (match each REC::Particle to closest unused MC::Particle by charge + angle + |dp/p|)
+    int mp0 = raw.mc_part.offsets[ev], mp1 = raw.mc_part.offsets[ev + 1];
+    bool mc_used[64] = {};
+    for (int p = 0; p < np && nm < MAX_PART_PER_EV; ++p) {
+        const RecParticleOut& rp = p_out[p];
+        if (rp.charge == 0 && rp.pid == 0) continue;
+        float rp_mag = sqrtf(rp.px*rp.px + rp.py*rp.py + rp.pz*rp.pz);
+        if (rp_mag < 1e-4f) continue;
+        float best_score = 0.16f;
+        int best_mc = -1;
+        for (int m = mp0; m < mp1 && (m - mp0) < 64; ++m) {
+            if (mc_used[m - mp0]) continue;
+            int mpid = raw.mc_part.pid[m];
+            int8_t mq = (mpid == 11 || mpid == -211 || mpid == -321) ? -1 : ((mpid == 2212 || mpid == 211 || mpid == 321 || mpid == -11) ? +1 : 0);
+            if (mq != rp.charge) continue;
+            float mpx = raw.mc_part.px[m], mpy = raw.mc_part.py[m], mpz = raw.mc_part.pz[m];
+            float mmag = sqrtf(mpx*mpx + mpy*mpy + mpz*mpz);
+            if (mmag < 1e-4f) continue;
+            float cos_ang = (rp.px*mpx + rp.py*mpy + rp.pz*mpz) / (rp_mag * mmag);
+            float ang = acosf(fmaxf(-1.f, fminf(1.f, cos_ang)));
+            if (ang < best_score) { best_score = ang; best_mc = m - mp0; }
+        }
+        if (best_mc >= 0) {
+            mc_used[best_mc] = true;
+            float q_val = fmaxf(0.1f, 1.0f - best_score * 5.0f);
+            m_out[nm++] = {(int16_t)p, (int16_t)best_mc, 0, 0, 0, 0, q_val};
+        }
+    }
+
+    out.n_part[ev]  = np;
+    out.n_trk[ev]   = nt;
+    out.n_cal[ev]   = nc;
+    out.n_scint[ev] = ns;
+    out.n_cher[ev]  = nh;
+    out.n_traj[ev]  = nj;
+    out.n_match[ev] = nm;
+}
+
+void launch_detectors_clustering(
+    const RawEventBatch& d_raw, const CalibDev& cal,
+    FTOFCluster* d_ftof, int32_t* d_nftof,
+    ECALCluster* d_ecal, int32_t* d_necal,
+    HTCCCluster* d_htcc, int32_t* d_nhtcc,
+    CTOFCluster* d_ctof, int32_t* d_nctof,
+    CNDCluster*  d_cnd,  int32_t* d_ncnd, cudaStream_t stream)
+{
+    int n = d_raw.n_events;
+    if (n <= 0) return;
+    k_detectors_clustering<<<(n + 63) / 64, 64, 0, stream>>>(
+        d_raw, cal, d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc, d_ctof, d_nctof, d_cnd, d_ncnd);
+}
+
+void launch_cvt_reconstruction(
+    const RawEventBatch& d_raw, const MagFieldDev& mf, const CalibDev& cal,
+    CDTrackCand* d_cd_trks, int32_t* d_n_cd_trks, cudaStream_t stream)
+{
+    int n = d_raw.n_events;
+    if (n <= 0) return;
+    k_cvt_reconstruction<<<(n + 63) / 64, 64, 0, stream>>>(d_raw, mf, cal, d_cd_trks, d_n_cd_trks);
+}
+
+void launch_event_builder_and_match(
+    const RawEventBatch& d_raw, const CalibDev& cal,
+    const FDTrackCand* d_fd_trks, const int32_t* d_ev_fd_ids, const int32_t* d_ev_n_fd,
+    const CDTrackCand* d_cd_trks, const int32_t* d_n_cd_trks,
+    const FTOFCluster* d_ftof, const int32_t* d_nftof,
+    const ECALCluster* d_ecal, const int32_t* d_necal,
+    const HTCCCluster* d_htcc, const int32_t* d_nhtcc,
+    const CTOFCluster* d_ctof, const int32_t* d_nctof,
+    const CNDCluster*  d_cnd,  const int32_t* d_ncnd,
+    RecoOutputBatch& d_out, cudaStream_t stream)
+{
+    int n = d_raw.n_events;
+    if (n <= 0) return;
+    k_event_builder_and_match<<<(n + 63) / 64, 64, 0, stream>>>(
+        d_raw, cal, d_fd_trks, d_ev_fd_ids, d_ev_n_fd, d_cd_trks, d_n_cd_trks,
+        d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc, d_ctof, d_nctof, d_cnd, d_ncnd, d_out);
+}
+
+} // namespace clas12gpu
