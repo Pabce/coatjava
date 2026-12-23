@@ -36,6 +36,8 @@ public class BANDEngine extends ReconstructionEngine {
 
 	@Override
 		public boolean processDataEvent(DataEvent event) {
+        if (!event.hasBank("BAND::adc") || !event.hasBank("BAND::tdc")) return true;
+
 			//System.out.println("**** NEW EVENT ****");
 			// update calibration constants based on run number if changed
 			setRunConditionsParameters(event);

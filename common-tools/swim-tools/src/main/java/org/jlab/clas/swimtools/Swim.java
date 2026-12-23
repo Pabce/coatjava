@@ -683,6 +683,50 @@ public class Swim {
 
     }
 
+    public boolean SwimPlaneInto(double nx, double ny, double nz, double px, double py, double pz, double accuracy, double[] out) {
+        if (this.SwimUnPhys) return false;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double nlen = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (nlen > 1e-12) {
+                double invN = 1.0 / nlen;
+                nx *= invN; ny *= invN; nz *= invN;
+                double d = (nx * px + ny * py + nz * pz) * 0.01;
+                int rc = WarpNative.nativeSwimSurface(
+                        WarpNative.SWIM_MODE_PLANE, 0, _charge, _pTot,
+                        _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                        nx, ny, nz, d, 0.0, 0.0, 0.0,
+                        accuracy * 0.01, _rMax, stepSize, 0, 0, out);
+                return rc >= 0;
+            }
+        }
+        double[] r = SwimPlane(new Vector3D(nx, ny, nz), new Point3D(px, py, pz), accuracy);
+        if (r == null) return false;
+        System.arraycopy(r, 0, out, 0, Math.min(r.length, out.length));
+        return true;
+    }
+
+    public boolean SwimGenCylinderInto(double p1x, double p1y, double p1z, double p2x, double p2y, double p2z, double radius, double accuracy, double[] out) {
+        if (this.SwimUnPhys) return false;
+        if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {
+            double x1 = p1x * 0.01, y1 = p1y * 0.01, z1 = p1z * 0.01;
+            double ax = p2x * 0.01 - x1, ay = p2y * 0.01 - y1, az = p2z * 0.01 - z1;
+            double alen = Math.sqrt(ax * ax + ay * ay + az * az);
+            if (alen > 1e-12) {
+                double invA = 1.0 / alen;
+                int rc = WarpNative.nativeSwimSurface(
+                        WarpNative.SWIM_MODE_GENCYL, 0, _charge, _pTot,
+                        _x0, _y0, _z0, _tx0, _ty0, _tz0,
+                        x1, y1, z1, ax * invA, ay * invA, az * invA, radius * 0.01,
+                        accuracy * 0.01, _rMax, stepSize, 0, 1, out);
+                return rc == 0;
+            }
+        }
+        double[] r = SwimGenCylinder(new Point3D(p1x, p1y, p1z), new Point3D(p2x, p2y, p2z), radius, accuracy);
+        if (r == null) return false;
+        System.arraycopy(r, 0, out, 0, Math.min(r.length, out.length));
+        return true;
+    }
+
     public double[] SwimPlane(Vector3D n, Point3D p, double accuracy)  {
         if (this.SwimUnPhys) return null;
         if (!WarpNative.SWIM_DISABLED && WarpNative.ensureMagFieldsSynced()) {

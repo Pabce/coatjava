@@ -602,10 +602,16 @@ public class BMTGeometry {
         return arcline;
     }
     
+    private final Cylindrical3D[][] cachedTileSurfaces = new Cylindrical3D[7][4];
+
     public Cylindrical3D getTileSurface(int layer, int sector) {
+        if (layer >= 0 && layer <= 6 && sector >= 0 && sector <= 3) {
+            Cylindrical3D cached = cachedTileSurfaces[layer][sector];
+            if (cached != null) return cached;
+        }
         double phMin  = this.getPhi(layer, sector)-this.getDPhi(layer, sector);
         double radius = this.getRadiusMidDrift(layer);
-        Point3D origin = new Point3D(radius*Math.cos(phMin), 
+        Point3D origin = new Point3D(radius*Math.cos(phMin),
                                      radius*Math.sin(phMin),
                                      this.getZmin(layer));
         Point3D  center = new Point3D(0,0,this.getZmin(layer));
@@ -613,6 +619,9 @@ public class BMTGeometry {
         Arc3D base = new Arc3D(origin, center, axis, 2*this.getDPhi(layer, sector));
         Cylindrical3D surface = new Cylindrical3D(base, this.getZmax(layer)-this.getZmin(layer));
         this.toGlobal(layer, sector).apply(surface);
+        if (layer >= 0 && layer <= 6 && sector >= 0 && sector <= 3) {
+            cachedTileSurfaces[layer][sector] = surface;
+        }
         return surface;
     }
     

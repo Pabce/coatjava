@@ -35,8 +35,42 @@ public class IndexedTable extends DefaultTableModel {
     private String                    precisionFormat = "%.6f";
     
     private Map<Integer,List<RowConstraint>>  constrains = new HashMap<Integer,List<RowConstraint>>(); 
+    private volatile String[] colNames = new String[0];
     
     private int DEBUG_MODE = 0;
+
+    private void syncColNames() {
+        int n = entryMap.size();
+        String[] arr = new String[n];
+        for (Map.Entry<String, Integer> e : entryMap.entrySet()) {
+            int idx = e.getValue().intValue();
+            if (idx >= 0 && idx < n) {
+                arr[idx] = e.getKey().intern();
+            }
+        }
+        this.colNames = arr;
+    }
+
+    private int resolveCol(String item) {
+        String[] names = this.colNames;
+        int n = names.length;
+        if (n != entryMap.size()) {
+            syncColNames();
+            names = this.colNames;
+            n = names.length;
+        }
+        for (int i = 0; i < n; i++) {
+            if (names[i] == item) return i;
+        }
+        if (n <= 24) {
+            for (int i = 0; i < n; i++) {
+                if (item.equals(names[i])) return i;
+            }
+            return -1;
+        }
+        Integer idx = this.entryMap.get(item);
+        return idx == null ? -1 : idx.intValue();
+    }
     
     public IndexedTable(int indexCount){
         entries = new IndexedList<IndexedEntry>(indexCount);
@@ -67,7 +101,7 @@ public class IndexedTable extends DefaultTableModel {
             entryTypes.put(tokens[0],tokens[1] );
             entryNames.add(tokens[0]);
         }
-    
+        this.syncColNames();
     }
     
     public void setPrecision(Integer precision){
@@ -110,57 +144,95 @@ public class IndexedTable extends DefaultTableModel {
     }
      
     public  void setIntValue(Integer value, String item, int... index){
-        if(this.entries.hasItem(index)==false){
+        IndexedEntry e = this.entries.getItem(index);
+        if (e == null) {
             if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not exist");
-        } else {
-            if(this.entryMap.containsKey(item)==false){
-              if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
-            } else {
-                Integer mapIndex = this.entryMap.get(item);
-                this.entries.getItem(index).setValue(mapIndex, value);
-            }
+            return;
         }
+        int col = resolveCol(item);
+        if (col < 0) {
+            if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
+            return;
+        }
+        e.setValue(col, value);
     }
-    
+
     public  void setDoubleValue(Double value, String item, int... index){
-        if(this.entries.hasItem(index)==false){
+        IndexedEntry e = this.entries.getItem(index);
+        if (e == null) {
             if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not exist");
-        } else {
-            if(this.entryMap.containsKey(item)==false){
-               if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
-            } else {
-                Integer mapIndex = this.entryMap.get(item);
-                this.entries.getItem(index).setValue(mapIndex, value);
-            }
+            return;
         }
+        int col = resolveCol(item);
+        if (col < 0) {
+            if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
+            return;
+        }
+        e.setValue(col, value);
     }
-    
+
+    public int  getIntValue(String item, int i0){
+        IndexedEntry e = this.entries.getItem(i0);
+        if (e == null) return 0;
+        int col = resolveCol(item);
+        return col < 0 ? 0 : e.getInt(col);
+    }
+    public int  getIntValue(String item, int i0, int i1){
+        IndexedEntry e = this.entries.getItem(i0, i1);
+        if (e == null) return 0;
+        int col = resolveCol(item);
+        return col < 0 ? 0 : e.getInt(col);
+    }
+    public int  getIntValue(String item, int i0, int i1, int i2){
+        IndexedEntry e = this.entries.getItem(i0, i1, i2);
+        if (e == null) return 0;
+        int col = resolveCol(item);
+        return col < 0 ? 0 : e.getInt(col);
+    }
     public int  getIntValue(String item, int... index){
-        if(this.entries.hasItem(index)==false){
+        IndexedEntry e = this.entries.getItem(index);
+        if (e == null) {
             if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not exist");
-        } else {
-            if(this.entryMap.containsKey(item)==false){
-               if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
-            } else {
-                Integer mapIndex = this.entryMap.get(item);
-                return this.entries.getItem(index).getValue(mapIndex).intValue();
-            }
+            return 0;
         }
-        return 0;
+        int col = resolveCol(item);
+        if (col < 0) {
+            if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
+            return 0;
+        }
+        return e.getInt(col);
     }
-    
+
+    public double  getDoubleValue(String item, int i0){
+        IndexedEntry e = this.entries.getItem(i0);
+        if (e == null) return 0;
+        int col = resolveCol(item);
+        return col < 0 ? 0 : e.getDouble(col);
+    }
+    public double  getDoubleValue(String item, int i0, int i1){
+        IndexedEntry e = this.entries.getItem(i0, i1);
+        if (e == null) return 0;
+        int col = resolveCol(item);
+        return col < 0 ? 0 : e.getDouble(col);
+    }
+    public double  getDoubleValue(String item, int i0, int i1, int i2){
+        IndexedEntry e = this.entries.getItem(i0, i1, i2);
+        if (e == null) return 0;
+        int col = resolveCol(item);
+        return col < 0 ? 0 : e.getDouble(col);
+    }
     public double  getDoubleValue(String item, int... index){
-        if(this.entries.hasItem(index)==false){
+        IndexedEntry e = this.entries.getItem(index);
+        if (e == null) {
             if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not exist");
-        } else {
-            if(this.entryMap.containsKey(item)==false){
-                if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
-            } else {
-                Integer mapIndex = this.entryMap.get(item);
-                return this.entries.getItem(index).getValue(mapIndex).doubleValue();
-            }
+            return 0;
         }
-        return 0;
+        int col = resolveCol(item);
+        if (col < 0) {
+            if(DEBUG_MODE>0) System.out.println( "[IndexedTable] ---> error.. entry does not have item = " + item);
+            return 0;
+        }
+        return e.getDouble(col);
     }
     
     public IndexedList getList(){
@@ -183,6 +255,7 @@ public class IndexedTable extends DefaultTableModel {
                 entryNames.add(form[0]);
             }
         }
+        this.syncColNames();
     }
     
     public void addEntryFromString(String[] values){
@@ -198,15 +271,16 @@ public class IndexedTable extends DefaultTableModel {
             index[i] = Integer.parseInt(values[i]);
         }
         
-        this.addEntry(index);
-
+        IndexedEntry entry = new IndexedEntry(entryMap.size());
+        final int idxOffset = indexNames.size();
         for(int i = 0; i < this.entryNames.size(); i++){
             if(entryTypes.get(entryNames.get(i)).compareTo("D")==0){
-                entries.getItem(index).setValue(i, Double.parseDouble(values[i+indexNames.size()]));
+                entry.setValue(i, Double.parseDouble(values[i + idxOffset]));
             } else {
-                entries.getItem(index).setValue(i, Integer.parseInt(values[i+indexNames.size()]));
+                entry.setValue(i, Integer.parseInt(values[i + idxOffset]));
             }
         }
+        this.entries.add(entry, index);
     }
     
     public void show(){        
@@ -380,23 +454,38 @@ public class IndexedTable extends DefaultTableModel {
     
     public static class IndexedEntry {
         
-        //private List<Number>  columnValues = ;
         int  entrySize = 0;
         List<Number>   entryValues = new ArrayList<Number>();
+        double[] dVals;
+        int[]    iVals;
         
         public IndexedEntry(int size){
             entrySize = size;
+            dVals = new double[size];
+            iVals = new int[size];
             for(int i = 0; i < size; i++){
                 entryValues.add(2.4);
+                dVals[i] = 2.4;
+                iVals[i] = 2;
             }
         }
         
         public void setValue(int index, Number value){
             entryValues.set(index, value);
+            dVals[index] = value.doubleValue();
+            iVals[index] = value.intValue();
         }
         
         public Number getValue(int index){
             return this.entryValues.get(index);
+        }
+
+        public double getDouble(int index){
+            return this.dVals[index];
+        }
+
+        public int getInt(int index){
+            return this.iVals[index];
         }
         
         public int getSize(){
@@ -406,6 +495,8 @@ public class IndexedTable extends DefaultTableModel {
         public void setSize(int size){
             this.entryValues.clear();
             this.entrySize = size;
+            dVals = new double[size];
+            iVals = new int[size];
             for(int i = 0; i < size; i++){
                 entryValues.add((Integer) 0);
             }

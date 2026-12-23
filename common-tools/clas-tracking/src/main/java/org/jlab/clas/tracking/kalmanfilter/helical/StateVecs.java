@@ -18,10 +18,11 @@ import org.jlab.geom.prim.Vector3D;
  */
 public class StateVecs extends AStateVecs {
 
-    
+    private final float[] _bScratch = new float[3];
+    private final double[] _swimOut = new double[8];
+
     @Override
     public boolean getStateVecPosAtMeasSite(StateVec sv, AMeasVecs.MeasVec mv, Swim swim) {
-        double[] swimPars = new double[7];
         
         if(mv.surface==null) return false;
         
@@ -100,48 +101,47 @@ public class StateVecs extends AStateVecs {
                 }
             }
             else {
-                swim.SetSwimParameters(sv.x/units.value(), sv.y/units.value(), sv.z/units.value(), 
-                                   dir*sv.px, dir*sv.py, dir*sv.pz, 
-                                   KFitter.polarity*(int) Math.signum(sv.kappa)*dir); 
-                if(mv.surface.plane!=null) {
-                    Vector3D norm = mv.surface.plane.normal();
-                    Point3D point = new Point3D(mv.surface.plane.point().x()/units.value(),
-                                                mv.surface.plane.point().y()/units.value(),
-                                                mv.surface.plane.point().z()/units.value());
-                    double accuracy = mv.surface.swimAccuracy/units.value();
-                    swimPars = swim.SwimPlane(norm,point,accuracy);
- //                   swimPars = swim.AdaptiveSwimPlane(point.x(), point.y(), point.z(), norm.x(), norm.y(), norm.z(), accuracy);
-                    if(swimPars==null)
+                final double uVal = units.value();
+                final double invU = 1.0 / uVal;
+                final double[] sp = this._swimOut;
+                swim.SetSwimParameters(sv.x * invU, sv.y * invU, sv.z * invU,
+                                   dir * sv.px, dir * sv.py, dir * sv.pz,
+                                   KFitter.polarity * (int) Math.signum(sv.kappa) * dir);
+                if (mv.surface.plane != null) {
+                    final Vector3D norm = mv.surface.plane.normal();
+                    final Point3D pt = mv.surface.plane.point();
+                    final double accuracy = mv.surface.swimAccuracy * invU;
+                    if (!swim.SwimPlaneInto(norm.x(), norm.y(), norm.z(),
+                            pt.x() * invU, pt.y() * invU, pt.z() * invU, accuracy, sp)) {
                         return false;
-
-                    sv.x = swimPars[0]*units.value();
-                    sv.y = swimPars[1]*units.value();
-                    sv.z = swimPars[2]*units.value();
-                    sv.px = swimPars[3]*dir;
-                    sv.py = swimPars[4]*dir;
-                    sv.pz = swimPars[5]*dir;
-                    sv.path = swimPars[6]*units.value();
+                    }
+                    sv.x = sp[0] * uVal;
+                    sv.y = sp[1] * uVal;
+                    sv.z = sp[2] * uVal;
+                    sv.px = sp[3] * dir;
+                    sv.py = sp[4] * dir;
+                    sv.pz = sp[5] * dir;
+                    sv.path = sp[6] * uVal;
+                } else {
+                    final double r = mv.surface.cylinder.baseArc().radius();
+                    final Line3D axis = mv.surface.cylinder.getAxis();
+                    final Point3D o = axis.origin();
+                    final Point3D e = axis.end();
+                    final double accuracy = mv.surface.swimAccuracy * invU;
+                    if (!swim.SwimGenCylinderInto(
+                            o.x() * invU, o.y() * invU, o.z() * invU,
+                            e.x() * invU, e.y() * invU, e.z() * invU,
+                            r * invU, accuracy, sp)) {
+                        return false;
+                    }
+                    sv.x = sp[0] * uVal;
+                    sv.y = sp[1] * uVal;
+                    sv.z = sp[2] * uVal;
+                    sv.px = sp[3] * dir;
+                    sv.py = sp[4] * dir;
+                    sv.pz = sp[5] * dir;
+                    sv.path = sp[6] * uVal;
                 }
-                else   {
-                    double r = mv.surface.cylinder.baseArc().radius();
-                    Point3D p1 = new Point3D(mv.surface.cylinder.getAxis().origin().x()/units.value(),
-                                             mv.surface.cylinder.getAxis().origin().y()/units.value(),
-                                             mv.surface.cylinder.getAxis().origin().z()/units.value()) ;
-                    Point3D p2 = new Point3D(mv.surface.cylinder.getAxis().end().x()/units.value(),
-                                             mv.surface.cylinder.getAxis().end().y()/units.value(),
-                                             mv.surface.cylinder.getAxis().end().z()/units.value()) ;
-                    double accuracy = mv.surface.swimAccuracy/units.value();
-                    swimPars = swim.SwimGenCylinder(p1, p2, r/units.value(), accuracy);
-                    if(swimPars==null)
-                        return false;
-                    sv.x = swimPars[0]*units.value();
-                    sv.y = swimPars[1]*units.value();
-                    sv.z = swimPars[2]*units.value();
-                    sv.px = swimPars[3]*dir;
-                    sv.py = swimPars[4]*dir;
-                    sv.pz = swimPars[5]*dir;
-                    sv.path = swimPars[6]*units.value();
-               }
             }
         }
         return true;
@@ -155,7 +155,11 @@ public class StateVecs extends AStateVecs {
             return false;
         }
         sv.k = mv.k;
-        if(swimmer!=null && !this.straight) sv.alpha = new B(sv.k, sv.x, sv.y, sv.z, swimmer).alpha;
+        if(swimmer!=null && !this.straight) {
+            final double invU = 1.0 / units.value();
+            swimmer.BfieldLab(sv.x * invU, sv.y * invU, sv.z * invU, _bScratch);
+            sv.alpha = 1.0 / (lightVel * Math.abs(_bScratch[2]));
+        }
         if(!this.straight) sv.pivotTransform(); //for straight tracks, keep the same pivot since F matrix is fixed anyway
         return true;
     }
@@ -180,79 +184,68 @@ public class StateVecs extends AStateVecs {
     
     @Override
     public double[][] F(StateVec iVec, StateVec fVec) {
-        double[][] FMat = new double[][]{
-                                        {1, 0, 0, 0, 0},
-                                        {0, 1, 0, 0, 0},
-                                        {0, 0, 1, 0, 0},
-                                        {0, 0, 0, 1, 0},
-                                        {0, 0, 0, 0, 1}
-                                        };
-        if(!this.straight) {
-            double deltaPhi0 = fVec.phi0 - iVec.phi0;
-            if(Math.abs(deltaPhi0)>Math.PI) deltaPhi0 -= Math.signum(deltaPhi0)*2*Math.PI;
-            double dphi0_prm_del_drho = -1. / (fVec.d_rho + iVec.alpha / iVec.kappa) * Math.sin(deltaPhi0);
-            double dphi0_prm_del_phi0 = (iVec.d_rho + iVec.alpha / iVec.kappa) / (fVec.d_rho + iVec.alpha / iVec.kappa) * Math.cos(deltaPhi0);
-            double dphi0_prm_del_kappa = (fVec.kappa/iVec.kappa)*(iVec.alpha / (iVec.kappa * iVec.kappa)) / (fVec.d_rho + iVec.alpha / iVec.kappa) * Math.sin(deltaPhi0);
-            double dphi0_prm_del_dz = 0;
-            double dphi0_prm_del_tanL = 0;
-
-            double drho_prm_del_drho = Math.cos(deltaPhi0);
-            double drho_prm_del_phi0 = (iVec.d_rho + iVec.alpha / iVec.kappa) * Math.sin(deltaPhi0);
-            double drho_prm_del_kappa = (fVec.kappa/iVec.kappa)*(iVec.alpha / (iVec.kappa * iVec.kappa)) * (1 - Math.cos(deltaPhi0));
-            double drho_prm_del_dz = 0;
-            double drho_prm_del_tanL = 0;
-
-            double dkappa_prm_del_drho = 0;
-            double dkappa_prm_del_phi0 = 0;
-            double dkappa_prm_del_dkappa = fVec.kappa/iVec.kappa;
-            double dkappa_prm_del_dz = 0;
-            double dkappa_prm_del_tanL = 0;
-
-            double dz_prm_del_drho = ((iVec.alpha / iVec.kappa) / (fVec.d_rho + iVec.alpha / iVec.kappa)) * iVec.tanL * Math.sin(deltaPhi0);
-            double dz_prm_del_phi0 = (iVec.alpha / iVec.kappa) * iVec.tanL * (1 - Math.cos(deltaPhi0) * (iVec.d_rho + iVec.alpha / iVec.kappa) / (fVec.d_rho + iVec.alpha / iVec.kappa));
-            double dz_prm_del_kappa = (fVec.kappa/iVec.kappa)*(iVec.alpha / (iVec.kappa * iVec.kappa)) * iVec.tanL * (deltaPhi0 - Math.sin(deltaPhi0) * (iVec.alpha / iVec.kappa) / (fVec.d_rho + iVec.alpha / iVec.kappa));
-            double dz_prm_del_dz = 1;
-            double dz_prm_del_tanL = -iVec.alpha * (deltaPhi0) / iVec.kappa;
-
-            double dtanL_prm_del_drho = 0;
-            double dtanL_prm_del_phi0 = 0;
-            double dtanL_prm_del_dkappa = 0;
-            double dtanL_prm_del_dz = 0;
-            double dtanL_prm_del_tanL = 1;
-
-            FMat = new double[][]{
-                {drho_prm_del_drho, drho_prm_del_phi0, drho_prm_del_kappa, drho_prm_del_dz, drho_prm_del_tanL},
-                {dphi0_prm_del_drho, dphi0_prm_del_phi0, dphi0_prm_del_kappa, dphi0_prm_del_dz, dphi0_prm_del_tanL},
-                {dkappa_prm_del_drho, dkappa_prm_del_phi0, dkappa_prm_del_dkappa, dkappa_prm_del_dz, dkappa_prm_del_tanL},
-                {dz_prm_del_drho, dz_prm_del_phi0, dz_prm_del_kappa, dz_prm_del_dz, dz_prm_del_tanL},
-                {dtanL_prm_del_drho, dtanL_prm_del_phi0, dtanL_prm_del_dkappa, dtanL_prm_del_dz, dtanL_prm_del_tanL}
+        if (this.straight) {
+            return new double[][]{
+                {1, 0, 0, 0, 0},
+                {0, 1, 0, 0, 0},
+                {0, 0, 1, 0, 0},
+                {0, 0, 0, 1, 0},
+                {0, 0, 0, 0, 1}
             };
         }
-        return FMat;
+        double deltaPhi0 = fVec.phi0 - iVec.phi0;
+        if (Math.abs(deltaPhi0) > Math.PI) deltaPhi0 -= Math.signum(deltaPhi0) * 2.0 * Math.PI;
+        final double sinD = Math.sin(deltaPhi0);
+        final double cosD = Math.cos(deltaPhi0);
+        final double invKi = 1.0 / iVec.kappa;
+        final double aOverK = iVec.alpha * invKi;
+        final double rI = iVec.d_rho + aOverK;
+        final double invRf = 1.0 / (fVec.d_rho + aOverK);
+        final double kRat = fVec.kappa * invKi;
+        final double kTerm = kRat * aOverK * invKi;
+        final double aOverK_tanL = aOverK * iVec.tanL;
+
+        final double drho_drho = cosD;
+        final double drho_phi0 = rI * sinD;
+        final double drho_kappa = kTerm * (1.0 - cosD);
+
+        final double dphi0_drho = -invRf * sinD;
+        final double dphi0_phi0 = rI * invRf * cosD;
+        final double dphi0_kappa = kTerm * invRf * sinD;
+
+        final double dz_drho = (aOverK * invRf) * iVec.tanL * sinD;
+        final double dz_phi0 = aOverK_tanL * (1.0 - cosD * rI * invRf);
+        final double dz_kappa = kTerm * iVec.tanL * (deltaPhi0 - sinD * aOverK * invRf);
+        final double dz_tanL = -aOverK * deltaPhi0;
+
+        return new double[][]{
+            {drho_drho,  drho_phi0,  drho_kappa,  0.0, 0.0},
+            {dphi0_drho, dphi0_phi0, dphi0_kappa, 0.0, 0.0},
+            {0.0,        0.0,        kRat,        0.0, 0.0},
+            {dz_drho,    dz_phi0,    dz_kappa,    1.0, dz_tanL},
+            {0.0,        0.0,        0.0,         0.0, 1.0}
+        };
     }
 
     @Override
     public double[][] Q(StateVec vec, AMeasVecs mv) {
-        double[][] Q = new double[5][5];
-              
-        if(this.mass<0) return Q;
-                
-        Surface surf = mv.measurements.get(vec.k).surface;
-        double cosEntranceAngle = this.getLocalDirAtMeasSite(vec, mv.measurements.get(vec.k));
+        final double[][] Q = new double[5][5];
+        if (this.mass < 0) return Q;
 
-        double p = Math.sqrt(vec.px*vec.px + vec.py*vec.py + vec.pz*vec.pz);
-        if(this.straight) p = 1;
-        
-        // Highland-Lynch-Dahl formula
-        double sctRMS = surf.getThetaMS(p, mass, cosEntranceAngle);
-        Q = new double[][]{
-            {0, 0, 0, 0, 0},
-            {0, sctRMS*sctRMS * (1 + vec.tanL * vec.tanL), 0, 0, 0},
-            {0, 0, sctRMS*sctRMS * (vec.kappa * vec.kappa * vec.tanL * vec.tanL), 0, sctRMS*sctRMS * (vec.kappa * vec.tanL * (1 + vec.tanL * vec.tanL))},
-            {0, 0, 0, 0, 0},
-            {0, 0, sctRMS*sctRMS * (vec.kappa * vec.tanL * (1 + vec.tanL * vec.tanL)), 0, sctRMS*sctRMS * (1 + vec.tanL * vec.tanL) * (1 + vec.tanL * vec.tanL)}
-        };
-        
+        final AMeasVecs.MeasVec m = mv.measurements.get(vec.k);
+        final double cosEntranceAngle = this.getLocalDirAtMeasSite(vec, m);
+        final double p = this.straight ? 1.0 : Math.sqrt(vec.px * vec.px + vec.py * vec.py + vec.pz * vec.pz);
+        final double sctRMS = m.surface.getThetaMS(p, mass, cosEntranceAngle);
+        final double s2 = sctRMS * sctRMS;
+        final double tL = vec.tanL;
+        final double onePlusT2 = 1.0 + tL * tL;
+        final double kT = vec.kappa * tL;
+        final double q24 = s2 * kT * onePlusT2;
+        Q[1][1] = s2 * onePlusT2;
+        Q[2][2] = s2 * kT * kT;
+        Q[2][4] = q24;
+        Q[4][2] = q24;
+        Q[4][4] = s2 * onePlusT2 * onePlusT2;
         return Q;
     }
     

@@ -292,15 +292,66 @@ public abstract class Geant4Basic {
         return volumeSolid;
     }
 
+    private static boolean intersectsInfiniteLineAABB(double[] aabb, Straight line) {
+        final Vector3d o = line.origin();
+        final Vector3d e = line.end();
+        final double dx = e.x - o.x;
+        final double dy = e.y - o.y;
+        final double dz = e.z - o.z;
+        double tMin = Double.NEGATIVE_INFINITY;
+        double tMax = Double.POSITIVE_INFINITY;
+        final double eps = 1e-6;
+        if (Math.abs(dx) < 1e-15) {
+            if (o.x < aabb[0] - eps || o.x > aabb[1] + eps) return false;
+        } else {
+            double inv = 1.0 / dx;
+            double t1 = (aabb[0] - eps - o.x) * inv;
+            double t2 = (aabb[1] + eps - o.x) * inv;
+            if (t1 > t2) { double tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+            if (tMin > tMax) return false;
+        }
+        if (Math.abs(dy) < 1e-15) {
+            if (o.y < aabb[2] - eps || o.y > aabb[3] + eps) return false;
+        } else {
+            double inv = 1.0 / dy;
+            double t1 = (aabb[2] - eps - o.y) * inv;
+            double t2 = (aabb[3] + eps - o.y) * inv;
+            if (t1 > t2) { double tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+            if (tMin > tMax) return false;
+        }
+        if (Math.abs(dz) < 1e-15) {
+            if (o.z < aabb[4] - eps || o.z > aabb[5] + eps) return false;
+        } else {
+            double inv = 1.0 / dz;
+            double t1 = (aabb[4] - eps - o.z) * inv;
+            double t2 = (aabb[5] + eps - o.z) * inv;
+            if (t1 > t2) { double tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+            if (tMin > tMax) return false;
+        }
+        return true;
+    }
+
     public List<DetHit> getIntersections(Straight line) {
         if (children.isEmpty()) {
             return getIntersectedHits(line);
         } else {
+            if (!intersectsInfiniteLineAABB(volumeCSG.getAABB(), line)) {
+                return new ArrayList<>();
+            }
             List<Vector3d> dots = volumeCSG.getIntersections(line.toLine());
-            if (dots.size() > 0) {
-                return children.stream()
-                        .flatMap(child -> child.getIntersections(line).stream())
-                        .collect(Collectors.toList());
+            if (!dots.isEmpty()) {
+                List<DetHit> out = new ArrayList<>();
+                for (int i = 0, n = children.size(); i < n; i++) {
+                    List<DetHit> ch = children.get(i).getIntersections(line);
+                    if (!ch.isEmpty()) out.addAll(ch);
+                }
+                return out;
             }
         }
 
@@ -311,15 +362,9 @@ public abstract class Geant4Basic {
         List<DetHit> hits = new ArrayList<>();
         if (this.isSensitive()) {
 
-            //mainly for complicated shapes
-            //if the number of polygons is large,
-            //it's more efficient to test the bounds on intersections
-            //before testing all polygons involved
-            if (volumeCSG.getPolygons().size() > 20) {
-                List<Vector3d> dots = volumeCSG.getBounds().toCSG().getIntersections(line.toLine());
-                if (dots.isEmpty()) {
-                    return hits;
-                }
+            // Zero-allocation analytical AABB rejection before polygon intersections
+            if (!intersectsInfiniteLineAABB(volumeCSG.getAABB(), line)) {
+                return hits;
             }
 
             List<Vector3d> dots = volumeCSG.getIntersections(line);

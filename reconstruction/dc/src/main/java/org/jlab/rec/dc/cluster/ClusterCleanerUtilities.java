@@ -17,6 +17,32 @@ public class ClusterCleanerUtilities {
 
     private static final Logger LOGGER = Logger.getLogger(ClusterCleanerUtilities.class.getName());
 
+    private static final int HOUGH_NT = 180;
+    private static final int HOUGH_NR = 130;
+    private static final double HOUGH_RMIN = -130.0;
+    private static final double HOUGH_RMAX = 130.0;
+    private static final float HOUGH_RSPAN = (float) (HOUGH_RMAX - HOUGH_RMIN);
+    private static final double[] HOUGH_COS = new double[HOUGH_NT];
+    private static final double[] HOUGH_SIN = new double[HOUGH_NT];
+    static {
+        double sizeThetaBin = (2.0 * Math.PI) / (double) HOUGH_NT;
+        for (int j_t = 0; j_t < HOUGH_NT; j_t++) {
+            double theta_j = (0.5 + j_t) * sizeThetaBin;
+            HOUGH_COS[j_t] = Math.cos(theta_j);
+            HOUGH_SIN[j_t] = Math.sin(theta_j);
+        }
+    }
+
+    private static final class HoughScratch {
+        final int[] accum = new int[HOUGH_NR * HOUGH_NT];
+        final int[] touched = new int[HOUGH_NR * HOUGH_NT];
+        final int[] binrMax = new int[HOUGH_NR * HOUGH_NT];
+        final int[] bintMax = new int[HOUGH_NR * HOUGH_NT];
+    }
+
+    private static final ThreadLocal<HoughScratch> HOUGH_SCRATCH =
+            ThreadLocal.withInitial(HoughScratch::new);
+
     public ClusterCleanerUtilities() {
         List<ArrayList<Hit>> sortdHits = new ArrayList<>();
         for(int l = 0; l < 6; l++) {
@@ -77,146 +103,111 @@ public class ClusterCleanerUtilities {
         /// determined.
         /// This is a preliminary pattern recognition method used to identify
         /// reconstructed hits belonging to the same track-segment.
-        int N_t = 180;
+        final HoughScratch hs = HOUGH_SCRATCH.get();
+        final int[] accum = hs.accum;
+        final int[] touched = hs.touched;
+        final int[] binrMaxR_Phi = hs.binrMax;
+        final int[] bintMaxR_Phi = hs.bintMax;
+        final double[] cosArr = HOUGH_COS;
+        final double[] sinArr = HOUGH_SIN;
+        final int cSize = clus.size();
+        int nTouched = 0;
 
-        // From this calculate the bin size in the theta accumulator array
-        double ThetaMin = 0.;
-        double ThetaMax = 2. * Math.PI;
-        double SizeThetaBin = (ThetaMax - ThetaMin) / ((double) N_t);
-
-        // Define the dimension of the r accumulator array
-        int N_r = 130;
-        // From this calculate the bin size in the theta accumulator array
-        double RMin = -130;
-        double RMax = 130;
-
-        int[][] R_Phi_Accumul;
-        R_Phi_Accumul = new int[N_r][N_t];
-
-        // cache the cos and sin theta values [for performance improvement]
-        double[] cosTheta_RPhi_array;
-        double[] sinTheta_RPhi_array;
-
-        // the values corresponding to the peaks in the array
-        double[] binrMaxR_Phi;
-        double[] bintMaxR_Phi;
-        binrMaxR_Phi = new double[N_r * N_t];
-        bintMaxR_Phi = new double[N_r * N_t];
-
-        cosTheta_RPhi_array = new double[N_t];
-        sinTheta_RPhi_array = new double[N_t];
-
-        for (int j_t = 0; j_t < N_t; j_t++) {
-            // theta_j in the middle of the bin :
-            double theta_j = ThetaMin + (0.5 + j_t) * SizeThetaBin;
-            cosTheta_RPhi_array[j_t] = Math.cos(theta_j);
-            sinTheta_RPhi_array[j_t] = Math.sin(theta_j);
-        }
-
-        // loop over points to fill the accumulator arrays
-        for (int i = 0; i < clus.size(); i++) {
-
-            double rho = clus.get(i).get_lX();
-            double phi = clus.get(i).get_lY();
-
-            // fill the accumulator arrays
-            for (int j_t = 0; j_t < N_t; j_t++) {
-                // cashed theta_j in the middle of the bin :
-                //double theta_j   = ThetaMin + (0.5 + j_t)*SizeThetaBin;
-                // r_j corresponding to that theta_j:
-                double r_j = rho * cosTheta_RPhi_array[j_t] + phi * sinTheta_RPhi_array[j_t];
-                // this value of r_j falls into the following bin in the r array:
-                int j_r = (int) Math.floor(N_r * (r_j - RMin) / (float) (RMax - RMin));
-
-                // increase this accumulator cell:
-                R_Phi_Accumul[j_r][j_t]++;
+        for (int i = 0; i < cSize; i++) {
+            final FittedHit h = clus.get(i);
+            final double rho = h.get_lX();
+            final double phi = h.get_lY();
+            for (int j_t = 0; j_t < HOUGH_NT; j_t++) {
+                final double r_j = rho * cosArr[j_t] + phi * sinArr[j_t];
+                final int j_r = (int) Math.floor(HOUGH_NR * (r_j - HOUGH_RMIN) / HOUGH_RSPAN);
+                final int idx = j_r * HOUGH_NT + j_t;
+                if (accum[idx] == 0) {
+                    touched[nTouched++] = idx;
+                }
+                accum[idx]++;
             }
-
         }
 
-        // loop over accumulator array to find peaks (allows for more than one peak for multiple tracks)
-        // The accumulator cell count must be at least half the total number of hits
-        // Make binrMax, bintMax arrays to allow for more than one peak
-        int threshold = Constants.DC_MIN_NLAYERS;
         int nbPeaksR_Phi = 0;
-
-        // 1st find the peaks in the R_Phi accumulator array
-        for (int ibinr1 = 0; ibinr1 < N_r; ibinr1++) {
-            for (int ibint1 = 0; ibint1 < N_t; ibint1++) {
-                //find the peak
-
-                if (R_Phi_Accumul[ibinr1][ibint1] >= Constants.DC_MIN_NLAYERS) {
-
-                    if (R_Phi_Accumul[ibinr1][ibint1] > threshold) {
-                        threshold = R_Phi_Accumul[ibinr1][ibint1];
-                    }
-
-                    binrMaxR_Phi[nbPeaksR_Phi] = ibinr1;
-                    bintMaxR_Phi[nbPeaksR_Phi] = ibint1;
-                    nbPeaksR_Phi++;
-
+        if (nTouched > 0) {
+            int minIdx = HOUGH_NR * HOUGH_NT, maxIdx = 0;
+            int minR = HOUGH_NR, maxR = 0;
+            for (int k = 0; k < nTouched; k++) {
+                int idx = touched[k];
+                if (accum[idx] >= Constants.DC_MIN_NLAYERS) {
+                    int r = idx / HOUGH_NT;
+                    if (r < minR) minR = r;
+                    if (r > maxR) maxR = r;
+                    if (idx < minIdx) minIdx = idx;
+                    if (idx > maxIdx) maxIdx = idx;
                 }
             }
+            if (minIdx <= maxIdx) {
+                for (int ibinr1 = minR; ibinr1 <= maxR; ibinr1++) {
+                    int rowBase = ibinr1 * HOUGH_NT;
+                    for (int ibint1 = 0; ibint1 < HOUGH_NT; ibint1++) {
+                        if (accum[rowBase + ibint1] >= Constants.DC_MIN_NLAYERS) {
+                            binrMaxR_Phi[nbPeaksR_Phi] = ibinr1;
+                            bintMaxR_Phi[nbPeaksR_Phi] = ibint1;
+                            nbPeaksR_Phi++;
+                        }
+                    }
+                }
+            }
+            for (int k = 0; k < nTouched; k++) {
+                accum[touched[k]] = 0;
+            }
         }
 
-        // For a given Maximum value of the accumulator, find the set of points associated with it;
-        //  for this, begin again loop over all the points
+        final double[] hitX = new double[cSize];
+        final double[] hitLY = new double[cSize];
+        final int[] hitLayer = new int[cSize];
+        for (int i = 0; i < cSize; i++) {
+            final FittedHit h = clus.get(i);
+            hitX[i] = h.get_X();
+            hitLY[i] = h.get_lY();
+            hitLayer[i] = h.get_Layer();
+        }
+
         List<FittedCluster> splitclusters = new ArrayList<>();
 
         for (int p = nbPeaksR_Phi - 1; p > -1; p--) {
-            // Make a new cluster
+            final int targetR = binrMaxR_Phi[p];
+            final int targetT = bintMaxR_Phi[p];
+            final double cosT = cosArr[targetT];
+            final double sinT = sinArr[targetT];
+
+            int layerMask = 0;
+            int matchCount = 0;
+            for (int i = 0; i < cSize; i++) {
+                final double r_j = hitX[i] * cosT + hitLY[i] * sinT;
+                final int j_r = (int) Math.floor(HOUGH_NR * (r_j - HOUGH_RMIN) / HOUGH_RSPAN);
+                if (j_r == targetR) {
+                    layerMask |= (1 << hitLayer[i]);
+                    matchCount++;
+                }
+            }
+            if (matchCount < Constants.DC_MIN_NLAYERS) continue;
+            if (Integer.bitCount(layerMask) < Constants.DC_MIN_NLAYERS) continue;
+            final int shifted = layerMask >>> Integer.numberOfTrailingZeros(layerMask);
+            if ((shifted & (shifted + 1)) != 0) continue;
 
             FittedCluster newClus = new FittedCluster(clus.getBaseCluster());
-
-            //remove all existing hits and add only the ones passing the criteria below
-            //newClus.removeAll(clus);
-            for (int i = 0; i < clus.size(); i++) {
-                double rho = clus.get(i).get_X();
-                double phi = clus.get(i).get_lY();
-
-                for (int j_t = 0; j_t < N_t; j_t++) {
-                    // theta_j in the middle of the bin :
-                    //double theta_j   = ThetaMin + (0.5 + j_t)*SizeThetaBin;
-                    // r_j corresponding to that theta_j:
-                    double r_j = rho * cosTheta_RPhi_array[j_t] + phi * sinTheta_RPhi_array[j_t];
-                    // this value of r_j falls into the following bin in the r array:
-                    int j_r = (int) Math.floor(N_r * (r_j - RMin) / (float) (RMax - RMin));
-
-                    // match bins:
-                    if (j_r == binrMaxR_Phi[p] && j_t == bintMaxR_Phi[p]) {
-                        newClus.add(clus.get(i));  // add this hit
-                    }
+            for (int i = 0; i < cSize; i++) {
+                final double r_j = hitX[i] * cosT + hitLY[i] * sinT;
+                final int j_r = (int) Math.floor(HOUGH_NR * (r_j - HOUGH_RMIN) / HOUGH_RSPAN);
+                if (j_r == targetR) {
+                    newClus.add(clus.get(i));
                 }
             }
-            //no gaps
-            List<Hit> contigArrayOfHits = new ArrayList<>(); //contiguous cluster
 
-            boolean passCluster = true;
-            for (int l = 1; l <= Constants.NLAYR; l++) {
-                for (int i = 0; i < newClus.size(); i++) {
-                    if (newClus.get(i).get_Layer() == l) {
-                        contigArrayOfHits.add(newClus.get(i));
-                    }
-                }
-            }
-            for (int i = 0; i < contigArrayOfHits.size() - 1; i++) { //if there is a gap do not include in list
-                if (contigArrayOfHits.get(i + 1).get_Layer() - contigArrayOfHits.get(i).get_Layer() > 1) {
-                    passCluster = false;
-                }
-            }
-            //require 4 layers to make a cluster
-            if (count_nlayers_in_cluster(contigArrayOfHits) < Constants.DC_MIN_NLAYERS) {
-                passCluster = false;
-            }
-
-            //require consistency with line
             cf.SetFitArray(newClus, "LC");
             cf.Fit(newClus, true);
             if (newClus.get_fitProb() < 0.9) {
-                passCluster = false;
+                continue;
             }
 
-            if (!(splitclusters.contains(newClus)) && passCluster) {
+            if (!(splitclusters.contains(newClus))) {
                 splitclusters.add(newClus);
             }
         }

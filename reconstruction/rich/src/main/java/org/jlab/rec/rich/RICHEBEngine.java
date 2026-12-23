@@ -97,6 +97,8 @@ public class RICHEBEngine extends ReconstructionEngine {
     @Override
     // ----------------
     public boolean processDataEvent(DataEvent event) {
+        if (!event.hasBank("RICH::tdc") && !event.hasBank("RICH::hits") && !event.hasBank("RICH::clusters") && !event.hasBank("RICH::Hit") && !event.hasBank("RICH::Cluster")) return true;
+
     // ----------------
 
         int debugMode = 0;

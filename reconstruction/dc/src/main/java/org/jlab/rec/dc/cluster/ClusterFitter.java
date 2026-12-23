@@ -22,84 +22,105 @@ public class ClusterFitter {
      *
      */
     private LineFitPars FitPars;
-    private final List<ArrayList<Double>> FitArray = new ArrayList<ArrayList<Double>>(); 
-    private final List<Double> x = new ArrayList<Double>();
-    private final List<Double> y = new ArrayList<Double>();
-    private final List<Double> ex = new ArrayList<Double>();
-    private final List<Double> ey = new ArrayList<Double>();
+    private double[] px = new double[32];
+    private double[] py = new double[32];
+    private double[] pw = new double[32];
+    private int nPts = 0;
+    private boolean hasZeroSigma = false;
     private final double stereo = Constants.COS6;
-    
+
     private String CoordinateSystem; // LC= local, TSC = tilted Sector
     public ClusterFitter() {
-        // TODO Auto-generated constructor stub
     }
     public void reset() {
-        for(int i =0; i<FitArray.size(); i++)
-            FitArray.get(i).clear();
-        FitArray.clear();
-        x.clear();
-        y.clear();
-        ex.clear();
-        ey.clear();
+        nPts = 0;
+        hasZeroSigma = false;
     }
     public void SetFitArray(FittedCluster clus, String system) {
-
         Collections.sort(clus);
-        //for(int i =0; i<FitArray.size(); i++)
-        //    FitArray.get(i).clear();
-        reset();
-        //double[][] fitArray = new double[4][clus.size()];
-        //double[] x = new double[clus.size()];
-        //double[] y = new double[clus.size()];
-        //double[] ex = new double[clus.size()];
-        //double[] ey = new double[clus.size()];
-        
-        
-        for (int i = 0; i < clus.size(); i++) {
-            if (system.equals("LC")) {
-                CoordinateSystem = "LC"; // local coordinate grid Delta_z = 1
-                x.add(i, clus.get(i).get_lX());
-                ex.add(i, (double) 0);
-                y.add(i, clus.get(i).get_lY());
-                ey.add(i, (double) 1);
-            }
-            if (system.equals("TSC")) {
-                CoordinateSystem = "TSC"; // local tilted coordinate system Delta_z ~ cell size
-                x.add(i, clus.get(i).get_Z());
-                ex.add(i, (double) 0);
-                y.add(i, clus.get(i).get_X());
-                //ey[i]= clus.get(i).get_DocaErr(); //CODEFIX1
-                ey.add(i, clus.get(i).get_DocaErr() / stereo); 
-            }
-
+        final int n = clus.size();
+        if (n > px.length) {
+            int cap = Math.max(n, px.length * 2);
+            px = new double[cap];
+            py = new double[cap];
+            pw = new double[cap];
         }
-        FitArray.add((ArrayList<Double>) x);
-        FitArray.add((ArrayList<Double>) ex);
-        FitArray.add((ArrayList<Double>) y);
-        FitArray.add((ArrayList<Double>) ey);
-        
+        nPts = n;
+        hasZeroSigma = false;
+        if ("LC".equals(system)) {
+            CoordinateSystem = "LC";
+            for (int i = 0; i < n; i++) {
+                final FittedHit h = clus.get(i);
+                px[i] = h.get_lX();
+                py[i] = h.get_lY();
+                pw[i] = 1.0;
+            }
+        } else if ("TSC".equals(system)) {
+            CoordinateSystem = "TSC";
+            for (int i = 0; i < n; i++) {
+                final FittedHit h = clus.get(i);
+                px[i] = h.get_Z();
+                py[i] = h.get_X();
+                final double sy = h.get_DocaErr() / stereo;
+                final double sy2 = sy * sy;
+                if (sy2 == 0.0) {
+                    hasZeroSigma = true;
+                    pw[i] = 0.0;
+                } else {
+                    pw[i] = 1.0 / sy2;
+                }
+            }
+        } else {
+            nPts = 0;
+        }
     }
     /**
-     * 
+     *
      * @param clus fitted cluster
      * @param SaveFitPars boolean to save the fit parameters
      */
     public void Fit(FittedCluster clus, boolean SaveFitPars) {
-        if (FitArray != null) {
-
-            LineFitter linefit = new LineFitter();
-            boolean linefitstatusOK = linefit.fitStatus(FitArray.get(0), FitArray.get(2), FitArray.get(1), FitArray.get(3), FitArray.get(0).size());
-
-            if (linefitstatusOK) //  Get the results of the fits
-            {
-                FitPars = linefit.getFit();
-            } else {
-                FitPars=null;
+        final int nbpoints = this.nPts;
+        if (nbpoints >= 2 && !this.hasZeroSigma) {
+            double Sw = 0., Sx = 0., Sy = 0., Sxx = 0., Sxy = 0.;
+            final double[] xs = this.px;
+            final double[] ys = this.py;
+            final double[] ws = this.pw;
+            for (int i = 0; i < nbpoints; i++) {
+                final double wi = ws[i];
+                final double xi = xs[i];
+                final double yi = ys[i];
+                Sw += wi;
+                Sx += xi * wi;
+                Sy += yi * wi;
+                Sxy += xi * yi * wi;
+                Sxx += xi * xi * wi;
             }
-            if (SaveFitPars) {
-                this.SetClusterFitParameters(clus);
+            double determ = Sw * Sxx - Sx * Sx;
+            if (determ < 1e-19) determ = 1e-19;
+            final double slopeSol = (Sw * Sxy - Sx * Sy) / determ;
+            final double intercSol = (Sy * Sxx - Sx * Sxy) / determ;
+            final double slopeEr = Math.sqrt(Sw / determ);
+            final double intercEr = Math.sqrt(Sxx / determ);
+            final double SlInCov = -Sx / determ;
+            if (Math.abs(slopeSol) >= 0 && Math.abs(intercSol) >= 0) {
+                double chi_2 = 0.;
+                final double[] pointchi_2 = new double[nbpoints];
+                for (int j = 0; j < nbpoints; j++) {
+                    final double diff = ys[j] - (slopeSol * xs[j] + intercSol);
+                    final double c2 = diff * diff * ws[j];
+                    chi_2 += c2;
+                    pointchi_2[j] = c2;
+                }
+                FitPars = new LineFitPars(slopeSol, intercSol, slopeEr, intercEr, SlInCov, chi_2, pointchi_2, nbpoints - 2);
+            } else {
+                FitPars = null;
             }
         } else {
+            FitPars = null;
+        }
+        if (SaveFitPars) {
+            this.SetClusterFitParameters(clus);
         }
     }
 
@@ -161,7 +182,7 @@ public class ClusterFitter {
      */
     public void SetResidualDerivedParams(FittedCluster clus, boolean calcTimeResidual, boolean resetLRAmbig, DCGeant4Factory DcDetector) {
 
-        if (FitPars == null || FitArray == null) {
+        if (FitPars == null || nPts == 0) {
             return;
         }
 
@@ -169,27 +190,21 @@ public class ClusterFitter {
         int[] nHitsInLyr = new int[6];
         int[] nLRresolvedInLyr = new int[6];
         int[] nPassingResAccCut = new int[6];
+        final double slope = FitPars.slope();
+        final double intercept = FitPars.intercept();
+        final double invNorm = 1.0 / Math.sqrt(1.0 + slope * slope);
 
         for (int i = 0; i < clus.size(); i++) {
-            nHitsInLyr[clus.get(i).get_Layer() - 1]++;
+            final FittedHit hit = clus.get(i);
+            nHitsInLyr[hit.get_Layer() - 1]++;
 
-            double residual = (FitArray.get(2).get(i) - FitPars.slope() * FitArray.get(0).get(i) - FitPars.intercept());
-            clus.get(i).set_Residual(residual);
-            //clus.get(i).set_ClusFitDoca(FitPars.slope()*FitArray[0][i]+FitPars.intercept());
-            //double xWire = GeometryLoader.dcDetector.getSector(0).getSuperlayer(clus.get(i).get_Superlayer()-1).getLayer(clus.get(i).get_Layer()-1).getComponent(clus.get(i).get_Wire()-1).getMidpoint().x();
-            //double zWire = GeometryLoader.dcDetector.getSector(0).getSuperlayer(clus.get(i).get_Superlayer()-1).getLayer(clus.get(i).get_Layer()-1).getComponent(clus.get(i).get_Wire()-1).getMidpoint().z();
-            double xWire = DcDetector.getWireMidpoint(clus.get(i).get_Sector() - 1, clus.get(i).get_Superlayer() - 1, clus.get(i).get_Layer() - 1, clus.get(i).get_Wire() - 1).x;
-            double zWire = DcDetector.getWireMidpoint(clus.get(i).get_Sector() - 1, clus.get(i).get_Superlayer() - 1, clus.get(i).get_Layer() - 1, clus.get(i).get_Wire() - 1).z;
+            double residual = (py[i] - slope * px[i] - intercept);
+            hit.set_Residual(residual);
+            eu.mihosoft.vrl.v3d.Vector3d mid = DcDetector.getWireMidpoint(hit.get_Sector() - 1, hit.get_Superlayer() - 1, hit.get_Layer() - 1, hit.get_Wire() - 1);
+            double xWire = mid.x;
+            double zWire = mid.z;
 
-            Line3D FitLine = new Line3D();
-            Point3D pointOnTrk = new Point3D(FitArray.get(0).get(0), FitPars.slope() * FitArray.get(0).get(0) + FitPars.intercept(), 0);
-            Vector3D trkDir = new Vector3D(1, FitPars.slope(), 0);
-            trkDir.unit();
-            FitLine.set(pointOnTrk, trkDir);
-            Point3D Wire = new Point3D(zWire, xWire, 0);
-            
-            //double trkDocaMP = -xWire + (FitPars.slope()*FitArray[0][i]+FitPars.intercept());
-            double trkDocaMP = FitLine.distance(Wire).length();
+            double trkDocaMP = Math.abs(xWire - (slope * zWire + intercept)) * invNorm;
             double trkDoca = trkDocaMP * stereo;
 
             clus.get(i).set_ClusFitDoca(trkDoca);

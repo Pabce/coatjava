@@ -64,11 +64,13 @@ TorusField gTorus;
 SolenoidField gSol;
 
 // Thread-local 1-cell L1 corner caches (turns 7.5 MB torus strides into 1-cycle L1 hits!)
-struct TorusCellCache {
+struct alignas(32) TorusCellCache {
     uint64_t ver = 0;
     int n1 = -1, n2 = -1, n3 = -1;
-    // Packed SoA: cX[8], cY[8], cZ[8] for clean auto-vectorization (96 bytes total)
-    float cx[8], cy[8], cz[8];
+    // Packed 32B-aligned SoA for AVX2 8-wide float FMA trilinear dot products
+    alignas(32) float cx[8];
+    alignas(32) float cy[8];
+    alignas(32) float cz[8];
 };
 struct SolCellCache {
     uint64_t ver = 0;
@@ -181,16 +183,16 @@ inline void evalTorusLab(float x, float y, float z, float& bxOut, float& byOut, 
 
     const double omxd = 1.0 - xd, omyd = 1.0 - yd, omzd = 1.0 - zd;
     const double w00 = omxd * omyd, w01 = omxd * yd, w10 = xd * omyd, w11 = xd * yd;
-    const double w[8] = {
+    alignas(32) const double w[8] = {
         w00 * omzd, w00 * zd, w01 * omzd, w01 * zd,
         w10 * omzd, w10 * zd, w11 * omzd, w11 * zd
     };
 
     double bx = 0.0, by = 0.0, bz = 0.0;
     for (int i = 0; i < 8; ++i) {
-        bx += tc.cx[i] * w[i];
-        by += tc.cy[i] * w[i];
-        bz += tc.cz[i] * w[i];
+        bx += (double)tc.cx[i] * w[i];
+        by += (double)tc.cy[i] * w[i];
+        bz += (double)tc.cz[i] * w[i];
     }
 
     if (flip) { bx = -bx; bz = -bz; }
@@ -204,6 +206,118 @@ inline void evalTorusLab(float x, float y, float z, float& bxOut, float& byOut, 
     bxOut = (float)(bx * sf);
     byOut = (float)(by * sf);
     bzOut = (float)(bz * sf);
+}
+
+inline void evalTorusAndSolSectorLocal(double xL, double yL, double zl,
+                                       float& bxOut, float& byOut, float& bzOut) {
+    bxOut = byOut = bzOut = 0.0f;
+    const double rhoSq = xL * xL + yL * yL;
+    const double rho = std::sqrt(rhoSq);
+
+    if (!gTorus.zero && gTorus.active) {
+        const double sz = zl - gTorus.shiftZ;
+        if (sz >= gTorus.zMin && sz < gTorus.zMax && sz < gTorus.fakeZMax
+                && rhoSq < gTorus.rMaxSq && rho >= gTorus.rMin) {
+            const bool flip = (yL < 0.0);
+            const double absY = flip ? -yL : yL;
+            double u = (xL > 0.0) ? (absY / xL) : 0.0;
+            if (u > INV_SQRT3) u = INV_SQRT3;
+            const double u2 = u * u;
+            const double absPhiDeg = u * (ATAN_C1 + u2 * (ATAN_C3 + u2 * (ATAN_C5
+                + u2 * (ATAN_C7 + u2 * (ATAN_C9 + u2 * ATAN_C11)))));
+
+            const double fp = (absPhiDeg - gTorus.pMin) * gTorus.invDP;
+            int n1 = (int)fp;
+            if (n1 < 0) n1 = 0; else if (n1 >= gTorus.nP - 1) n1 = gTorus.nP - 2;
+            const double xd = fp - n1;
+
+            const double fr = (rho - gTorus.rMin) * gTorus.invDR;
+            int n2 = (int)fr;
+            if (n2 < 0) n2 = 0; else if (n2 >= gTorus.nR - 1) n2 = gTorus.nR - 2;
+            const double yd = fr - n2;
+
+            const double fz = (sz - gTorus.zMin) * gTorus.invDZ;
+            int n3 = (int)fz;
+            if (n3 < 0) n3 = 0; else if (n3 >= gTorus.nZ - 1) n3 = gTorus.nZ - 2;
+            const double zd = fz - n3;
+
+            TorusCellCache& tc = tlTorusCache;
+            if (tc.n1 != n1 || tc.n2 != n2 || tc.n3 != n3 || tc.ver != gTorus.version) {
+                const float* __restrict d = gTorus.data.data();
+                const int b000 = n1 * gTorus.stride1 + n2 * gTorus.stride2 + n3 * 3;
+                const int b001 = b000 + 3;
+                const int b010 = b000 + gTorus.stride2;
+                const int b011 = b010 + 3;
+                const int b100 = b000 + gTorus.stride1;
+                const int b101 = b100 + 3;
+                const int b110 = b100 + gTorus.stride2;
+                const int b111 = b110 + 3;
+                const int idxs[8] = {b000, b001, b010, b011, b100, b101, b110, b111};
+                for (int i = 0; i < 8; ++i) {
+                    int bi = idxs[i];
+                    tc.cx[i] = d[bi];
+                    tc.cy[i] = d[bi + 1];
+                    tc.cz[i] = d[bi + 2];
+                }
+                tc.n1 = n1; tc.n2 = n2; tc.n3 = n3; tc.ver = gTorus.version;
+            }
+
+            const double omxd = 1.0 - xd, omyd = 1.0 - yd, omzd = 1.0 - zd;
+            const double w00 = omxd * omyd, w01 = omxd * yd, w10 = xd * omyd, w11 = xd * yd;
+            alignas(32) const double w[8] = {
+                w00 * omzd, w00 * zd, w01 * omzd, w01 * zd,
+                w10 * omzd, w10 * zd, w11 * omzd, w11 * zd
+            };
+            double bx = 0.0, by = 0.0, bz = 0.0;
+            for (int i = 0; i < 8; ++i) {
+                bx += (double)tc.cx[i] * w[i];
+                by += (double)tc.cy[i] * w[i];
+                bz += (double)tc.cz[i] * w[i];
+            }
+            if (flip) { bx = -bx; bz = -bz; }
+            const double sf = gTorus.scale;
+            bxOut = (float)(bx * sf);
+            byOut = (float)(by * sf);
+            bzOut = (float)(bz * sf);
+        }
+    }
+
+    if (!gSol.zero && gSol.active) {
+        const double sz = zl - gSol.shiftZ;
+        if (sz >= gSol.zMin && sz < gSol.zMax && sz < gSol.fakeZMax
+                && rhoSq < gSol.rMaxSq && rho >= gSol.rMin) {
+            const double fr = (rho - gSol.rMin) * gSol.invDR;
+            int nr = (int)fr;
+            if (nr >= gSol.nR - 1) nr = gSol.nR - 2;
+            const double fz = (sz - gSol.zMin) * gSol.invDZ;
+            int nz = (int)fz;
+            if (nz >= gSol.nZ - 1) nz = gSol.nZ - 2;
+            SolCellCache& sc = tlSolCache;
+            if (sc.nr != nr || sc.nz != nz || sc.ver != gSol.version) {
+                const float* __restrict d = gSol.data.data();
+                const int i0 = nr * gSol.rStride + nz * 3;
+                const int i1 = i0 + gSol.rStride;
+                sc.br[0] = d[i0 + 1]; sc.br[1] = d[i0 + 4]; sc.br[2] = d[i1 + 1]; sc.br[3] = d[i1 + 4];
+                sc.bz[0] = d[i0 + 2]; sc.bz[1] = d[i0 + 5]; sc.bz[2] = d[i1 + 2]; sc.bz[3] = d[i1 + 5];
+                sc.nr = nr; sc.nz = nz; sc.ver = gSol.version;
+            }
+            const double f1 = fr - nr, f2 = fz - nz;
+            const double g1 = 1.0 - f1, g2 = 1.0 - f2;
+            const double brho = sc.br[0] * (g1 * g2) + sc.br[1] * (g1 * f2)
+                              + sc.br[2] * (f1 * g2) + sc.br[3] * (f1 * f2);
+            const double bzv  = sc.bz[0] * (g1 * g2) + sc.bz[1] * (g1 * f2)
+                              + sc.bz[2] * (f1 * g2) + sc.bz[3] * (f1 * f2);
+            const double sf = gSol.scale;
+            if (rho > 0.0) {
+                const double k = (brho * sf) / rho;
+                bxOut += (float)(k * xL);
+                byOut += (float)(k * yL);
+            } else {
+                bxOut += (float)(brho * sf);
+            }
+            bzOut += (float)(bzv * sf);
+        }
+    }
 }
 
 inline void addSolenoidLab(float x, float y, float z, float& bx, float& by, float& bz) {
@@ -266,6 +380,19 @@ inline void evalBfieldTiltedKG(int sector, double x_cm, double y_cm, double z_cm
                                double& bxKG, double& byKG, double& bzKG) {
     const float xt = (float)x_cm, yt = (float)y_cm, zt = (float)z_cm;
     const float zl = -M12 * xt + M11 * zt;
+    if (gTorus.shiftX == 0.0 && gTorus.shiftY == 0.0 && gSol.shiftX == 0.0 && gSol.shiftY == 0.0
+            && sector >= 1 && sector <= 6) {
+        const double xSec = (double)(M11 * xt + M12 * zt);
+        const double ySec = (double)yt;
+        if (xSec > 0.0 && std::abs(ySec) <= xSec * INV_SQRT3) {
+            float bxs, bys, bzl;
+            evalTorusAndSolSectorLocal(xSec, ySec, (double)zl, bxs, bys, bzl);
+            bxKG = (double)(M11 * bxs - M12 * bzl);
+            byKG = (double)bys;
+            bzKG = (double)(M12 * bxs + M11 * bzl);
+            return;
+        }
+    }
     float xl, yl;
     switch (sector) {
         case 1: xl =  M11 * xt + M12 * zt; yl =  yt; break;

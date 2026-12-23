@@ -75,21 +75,28 @@ public abstract class AMeasVecs {
         if( this.measurements.get(stateVec.k).surface.type == Type.PLANEWITHSTRIP || 
                 this.measurements.get(stateVec.k).surface.type == Type.CYLINDERWITHSTRIP) { 
             if(this.measurements.get(stateVec.k).surface.strip.type == Strip.Type.XYZ) {
-                Line3D l = new Line3D(this.measurements.get(stateVec.k).surface.lineEndPoint1, 
-                this.measurements.get(stateVec.k).surface.lineEndPoint2);
-                //value = l.distance(new Point3D(stateVec.x, stateVec.y, stateVec.z)).length(); 
-                if(l.direction().z()<0) {
-                    l.setEnd(this.measurements.get(stateVec.k).surface.lineEndPoint1);
-                    l.setOrigin(this.measurements.get(stateVec.k).surface.lineEndPoint2);
+                final Surface surf = this.measurements.get(stateVec.k).surface;
+                Point3D p0 = surf.lineEndPoint1;
+                Point3D p1 = surf.lineEndPoint2;
+                double vx = p1.x() - p0.x(), vy = p1.y() - p0.y(), vz = p1.z() - p0.z();
+                if (vz < 0.0) {
+                    Point3D tmp = p0; p0 = p1; p1 = tmp;
+                    vx = -vx; vy = -vy; vz = -vz;
                 }
-                Line3D WL = new Line3D();
-                WL.copy(l);
-                Point3D svP = new Point3D(stateVec.x, stateVec.y, stateVec.z);
-                WL.copy(WL.distance(svP));
-                double sideStrip = -Math.signum(l.direction().cross(WL.direction()).
-                        dot(this.measurements.get(stateVec.k).surface.plane.normal()));
-                //double sideStrip = Math.signum(l.direction().y()*WL.direction().x()+l.direction().x()*WL.direction().y());
-                value = WL.length()*sideStrip; 
+                final double wx = stateVec.x - p0.x();
+                final double wy = stateVec.y - p0.y();
+                final double wz = stateVec.z - p0.z();
+                final double b = (wx * vx + wy * vy + wz * vz) / (vx * vx + vy * vy + vz * vz);
+                final double dx = wx - b * vx;
+                final double dy = wy - b * vy;
+                final double dz = wz - b * vz;
+                final double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                final double cx = vy * dz - vz * dy;
+                final double cy = vz * dx - vx * dz;
+                final double cz = vx * dy - vy * dx;
+                final org.jlab.geom.prim.Vector3D norm = surf.plane.normal();
+                final double sideStrip = -Math.signum(cx * norm.x() + cy * norm.y() + cz * norm.z());
+                value = len * sideStrip;
             }
             if(this.measurements.get(stateVec.k).surface.strip.type == Strip.Type.Z) { 
                 Transformation3D toLocal =this.measurements.get(stateVec.k).surface.toLocal();
@@ -151,22 +158,28 @@ public abstract class AMeasVecs {
         if( this.measurements.get(stateVec.k).surface.type == Type.PLANEWITHSTRIP || 
                 this.measurements.get(stateVec.k).surface.type == Type.CYLINDERWITHSTRIP) { 
             if(this.measurements.get(stateVec.k).surface.strip.type == Strip.Type.XYZ) {
-                Line3D l = new Line3D(this.measurements.get(stateVec.k).surface.lineEndPoint1, 
-                this.measurements.get(stateVec.k).surface.lineEndPoint2);
-                //value = l.distance(new Point3D(stateVec.x, stateVec.y, stateVec.z)).length();
-                if(l.direction().z()<0) {
-                    l.setEnd(this.measurements.get(stateVec.k).surface.lineEndPoint1);
-                    l.setOrigin(this.measurements.get(stateVec.k).surface.lineEndPoint2);
+                final Surface surf = this.measurements.get(stateVec.k).surface;
+                Point3D p0 = surf.lineEndPoint1;
+                Point3D p1 = surf.lineEndPoint2;
+                double vx = p1.x() - p0.x(), vy = p1.y() - p0.y(), vz = p1.z() - p0.z();
+                if (vz < 0.0) {
+                    Point3D tmp = p0; p0 = p1; p1 = tmp;
+                    vx = -vx; vy = -vy; vz = -vz;
                 }
-                Line3D WL = new Line3D();
-                WL.copy(l);
-                Point3D svP = new Point3D(stateVec.x, stateVec.y, stateVec.z);
-                WL.copy(WL.distance(svP));
-                double sideStrip = -Math.signum(l.direction().cross(WL.direction()).
-                        dot(this.measurements.get(stateVec.k).surface.plane.normal())); 
-                //double sideStrip = Math.signum(l.direction().y()*WL.direction().x()+l.direction().x()*WL.direction().y());
-                value = WL.length()*sideStrip;
-                
+                final double wx = stateVec.x - p0.x();
+                final double wy = stateVec.y - p0.y();
+                final double wz = stateVec.z - p0.z();
+                final double b = (wx * vx + wy * vy + wz * vz) / (vx * vx + vy * vy + vz * vz);
+                final double dx = wx - b * vx;
+                final double dy = wy - b * vy;
+                final double dz = wz - b * vz;
+                final double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                final double cx = vy * dz - vz * dy;
+                final double cy = vz * dx - vx * dz;
+                final double cz = vx * dy - vy * dx;
+                final org.jlab.geom.prim.Vector3D norm = surf.plane.normal();
+                final double sideStrip = -Math.signum(cx * norm.x() + cy * norm.y() + cz * norm.z());
+                value = len * sideStrip;
             }
             if(this.measurements.get(stateVec.k).surface.strip.type == Strip.Type.Z) {
                value = stateVec.z;

@@ -82,23 +82,25 @@ public abstract class AStateVecs {
 
         if(dir<0) this.corrForEloss(dir, fVec, mv);
 
-        //transport covariance matrix
-        double[][] fCov = this.propagateCovMat(iVec, fVec);
-        double[][] fQ = null;
-        
-        if(dir>0) {
-            double[][] iQ = this.Q(iVec, mv);
-            fQ = this.propagateMatrix(iVec, fVec, iQ);
-//            System.out.println("From " + i + " to " + f + " including material from surface " + i + " with X0 = " +  mv.measurements.get(i).surface.getToverX0());
-//            System.out.println(mv.measurements.get(i).surface.toString());
-                        }
-        else {
-            fQ =this.Q(fVec, mv);
-//            System.out.println("From " + i + " to " + f + " including material from surface " + f + " with X0 = " +  mv.measurements.get(f).surface.getToverX0());
-//            System.out.println(mv.measurements.get(f).surface.toString());
-        }
+        //transport covariance matrix (compute F once, zero intermediate 5x5 allocs)
+        final double[][] FMat = this.F(iVec, fVec);
+        iVec.F = FMat;
+        final double[][] fCov = conjugate5x5(FMat, iVec.covMat);
         if (fCov != null) {
-            fVec.covMat = addProcessNoise(fCov, fQ);            
+            if (dir > 0) {
+                final double[][] iQ = this.Q(iVec, mv);
+                addConjugate5x5InPlace(fCov, FMat, iQ);
+            } else {
+                final double[][] fQ = this.Q(fVec, mv);
+                for (int r = 0; r < 5; r++) {
+                    final double[] cr = fCov[r];
+                    final double[] qr = fQ[r];
+                    for (int c = 0; c < 5; c++) {
+                        if (qr[c] != 0.0) cr[c] += qr[c];
+                    }
+                }
+            }
+            fVec.covMat = fCov;
         }
         
         return fVec;
@@ -117,11 +119,69 @@ public abstract class AStateVecs {
         return this.propagateMatrix(ivec, fvec, ivec.covMat);
     }
     
+    private final double[] _tmpFC = new double[25];
+
+    private double[][] conjugate5x5(double[][] F, double[][] C) {
+        final double[] t = this._tmpFC;
+        for (int i = 0; i < 5; i++) {
+            final double[] fi = F[i];
+            final double f0 = fi[0], f1 = fi[1], f2 = fi[2], f3 = fi[3], f4 = fi[4];
+            final int base = i * 5;
+            for (int j = 0; j < 5; j++) {
+                double s = 0.0;
+                if (f0 != 0.0) s += f0 * C[0][j];
+                if (f1 != 0.0) s += f1 * C[1][j];
+                if (f2 != 0.0) s += f2 * C[2][j];
+                if (f3 != 0.0) s += f3 * C[3][j];
+                if (f4 != 0.0) s += f4 * C[4][j];
+                t[base + j] = s;
+            }
+        }
+        final double[][] out = new double[5][5];
+        for (int i = 0; i < 5; i++) {
+            final int base = i * 5;
+            final double t0 = t[base], t1 = t[base + 1], t2 = t[base + 2], t3 = t[base + 3], t4 = t[base + 4];
+            final double[] oi = out[i];
+            for (int j = 0; j < 5; j++) {
+                final double[] fj = F[j];
+                oi[j] = t0 * fj[0] + t1 * fj[1] + t2 * fj[2] + t3 * fj[3] + t4 * fj[4];
+            }
+        }
+        return out;
+    }
+
+    private void addConjugate5x5InPlace(double[][] dst, double[][] F, double[][] Q) {
+        if (Q == null) return;
+        final double[] t = this._tmpFC;
+        for (int i = 0; i < 5; i++) {
+            final double[] fi = F[i];
+            final double f0 = fi[0], f1 = fi[1], f2 = fi[2], f3 = fi[3], f4 = fi[4];
+            final int base = i * 5;
+            for (int j = 0; j < 5; j++) {
+                double s = 0.0;
+                if (f0 != 0.0) s += f0 * Q[0][j];
+                if (f1 != 0.0) s += f1 * Q[1][j];
+                if (f2 != 0.0) s += f2 * Q[2][j];
+                if (f3 != 0.0) s += f3 * Q[3][j];
+                if (f4 != 0.0) s += f4 * Q[4][j];
+                t[base + j] = s;
+            }
+        }
+        for (int i = 0; i < 5; i++) {
+            final int base = i * 5;
+            final double t0 = t[base], t1 = t[base + 1], t2 = t[base + 2], t3 = t[base + 3], t4 = t[base + 4];
+            final double[] di = dst[i];
+            for (int j = 0; j < 5; j++) {
+                final double[] fj = F[j];
+                di[j] += t0 * fj[0] + t1 * fj[1] + t2 * fj[2] + t3 * fj[3] + t4 * fj[4];
+            }
+        }
+    }
+
     private double[][] propagateMatrix(StateVec ivec, StateVec fvec, double[][] matrix) {
-        double[][] FMat  = this.F(ivec, fvec);
-        double[][] FMatT = this.transposeMatrix(FMat);
+        double[][] FMat = this.F(ivec, fvec);
         ivec.F = FMat;
-        return multiplyMatrices(FMat, matrix, FMatT);
+        return conjugate5x5(FMat, matrix);
     }
     
     private double[][] multiplyMatrices(double[][] firstMatrix, double[][] secondMatrix) {
@@ -180,13 +240,14 @@ public abstract class AStateVecs {
                 mv.surface.type!=Type.LINE) 
             return 1;
         else {
-            Point3D  pos = new Point3D(vec.x, vec.y, vec.z);
-            Vector3D dir = new Vector3D(vec.px, vec.py, vec.pz).asUnit();
             if(mv.surface.type==Type.PLANEWITHSTRIP) {
                 Vector3D norm = mv.surface.plane.normal();
-                return Math.abs(norm.dot(dir));
+                double invP = 1.0 / Math.sqrt(vec.px * vec.px + vec.py * vec.py + vec.pz * vec.pz);
+                return Math.abs((norm.x() * vec.px + norm.y() * vec.py + norm.z() * vec.pz) * invP);
             }
-            else if(mv.surface.type==Type.CYLINDERWITHSTRIP) {
+            Point3D  pos = new Point3D(vec.x, vec.y, vec.z);
+            Vector3D dir = new Vector3D(vec.px, vec.py, vec.pz).asUnit();
+            if(mv.surface.type==Type.CYLINDERWITHSTRIP) {
                 mv.surface.toLocal().apply(pos);
                 mv.surface.toLocal().apply(dir);
                 Vector3D norm = pos.toVector3D().asUnit();
@@ -270,7 +331,8 @@ public abstract class AStateVecs {
             return new StateVec(this);
         }
         
-        public final void copy(StateVec s) {
+        public final void copyStateOnly(StateVec s) {
+            this.k = s.k;
             this.d_rho = s.d_rho;
             this.phi0 = s.phi0;
             this.kappa = s.kappa;
@@ -294,6 +356,10 @@ public abstract class AStateVecs {
             this.energyLoss = s.energyLoss;
             this.dx = s.dx;
             this.path = s.path;
+        }
+
+        public final void copy(StateVec s) {
+            this.copyStateOnly(s);
             this.covMat = this.copyMatrix(s.covMat);
             this.F = this.copyMatrix(s.F);
         }
@@ -307,13 +373,12 @@ public abstract class AStateVecs {
         }
         
         private double[][] copyMatrix(double[][] c) {
-            int rows = c.length;
-            int cols = c[0].length;
-            double[][] cCopy = new double[rows][cols];
+            if (c == null) return null;
+            final int rows = c.length;
+            final int cols = c[0].length;
+            final double[][] cCopy = new double[rows][cols];
             for (int ir = 0; ir < rows; ir++) {
-                for (int ic = 0; ic < cols; ic++) {
-                    cCopy[ir][ic] = c[ir][ic];
-                }
+                System.arraycopy(c[ir], 0, cCopy[ir], 0, cols);
             }
             return cCopy;
         }
@@ -329,30 +394,38 @@ public abstract class AStateVecs {
         }
         
         public void updateFromHelix() {
-            this.x = x0 + this.d_rho * Math.cos(this.phi0) + this.alpha / this.kappa * (Math.cos(this.phi0) - Math.cos(this.phi0 + this.phi));
-            this.y = y0 + this.d_rho * Math.sin(this.phi0) + this.alpha / this.kappa * (Math.sin(this.phi0) - Math.sin(this.phi0 + this.phi));
-            this.z = z0 + this.dz - this.alpha / this.kappa * this.tanL * this.phi;
-            this.px = -Math.sin(this.phi0 + this.phi) / Math.abs(this.kappa);
-            this.py = Math.cos(this.phi0 + this.phi) / Math.abs(this.kappa);
-            this.pz = this.tanL / Math.abs(this.kappa);
+            final double c0 = Math.cos(this.phi0);
+            final double s0 = Math.sin(this.phi0);
+            final double p0p = this.phi0 + this.phi;
+            final double cp = Math.cos(p0p);
+            final double sp = Math.sin(p0p);
+            final double aOverK = this.alpha / this.kappa;
+            final double invAbsK = 1.0 / Math.abs(this.kappa);
+            this.x = x0 + this.d_rho * c0 + aOverK * (c0 - cp);
+            this.y = y0 + this.d_rho * s0 + aOverK * (s0 - sp);
+            this.z = z0 + this.dz - aOverK * this.tanL * this.phi;
+            this.px = -sp * invAbsK;
+            this.py = cp * invAbsK;
+            this.pz = this.tanL * invAbsK;
         }
 
         public final void updateHelix() {
-            double kappa = Math.signum(this.kappa) / Math.sqrt(this.px * this.px + this.py * this.py);
-            double tanL = Math.abs(kappa) * this.pz;
-            double phit = Math.atan2(-this.px, this.py);
-            double xcen = this.x + Math.signum(kappa) * this.alpha * this.py;
-            double ycen = this.y - Math.signum(kappa) * this.alpha * this.px;
-            double phi0 = Math.atan2(ycen - y0, xcen - x0);
-            if (Math.signum(kappa) < 0) {
-                phi0 = Math.atan2(-(ycen - y0), -(xcen - x0));
-            }
+            final double sgnK = Math.signum(this.kappa);
+            final double kappa = sgnK / Math.sqrt(this.px * this.px + this.py * this.py);
+            final double tanL = Math.abs(kappa) * this.pz;
+            final double phit = Math.atan2(-this.px, this.py);
+            final double sgnA = sgnK * this.alpha;
+            final double dx = (this.x + sgnA * this.py) - x0;
+            final double dy = (this.y - sgnA * this.px) - y0;
+            final double phi0 = (sgnK < 0.0) ? Math.atan2(-dy, -dx) : Math.atan2(dy, dx);
             double phi = phit - phi0;
             if (Math.abs(phi) > Math.PI) {
-                phi -= 2 * Math.signum(phi) * Math.PI;
+                phi -= 2.0 * Math.signum(phi) * Math.PI;
             }
-            double drho = (xcen - x0) * Math.cos(phi0) + (ycen - y0) * Math.sin(phi0) - this.alpha / kappa;
-            double dz = this.z - z0 + this.alpha / kappa * tanL * phi;
+            final double rCen = Math.sqrt(dx * dx + dy * dy);
+            final double aOverK = this.alpha / kappa;
+            final double drho = ((sgnK < 0.0) ? -rCen : rCen) - aOverK;
+            final double dz = this.z - z0 + aOverK * tanL * phi;
             this.d_rho = drho;
             this.phi0 = phi0;
             this.kappa = kappa;
@@ -372,7 +445,22 @@ public abstract class AStateVecs {
         }
 
         public void pivotTransform() {
-            this.setPivot(this.x, this.y, this.z);
+            if (this.alpha > 0.0 && this.kappa != 0.0) {
+                this.x0 = this.x;
+                this.y0 = this.y;
+                this.z0 = this.z;
+                final double sgnK = Math.signum(this.kappa);
+                final double pt = Math.sqrt(this.px * this.px + this.py * this.py);
+                final double k = sgnK / pt;
+                this.kappa = k;
+                this.tanL = Math.abs(k) * this.pz;
+                this.phi0 = Math.atan2(-this.px, this.py);
+                this.phi = 0.0;
+                this.d_rho = 0.0;
+                this.dz = 0.0;
+            } else {
+                this.setPivot(this.x, this.y, this.z);
+            }
         }
 
         public final void setPivot(double xPivot, double yPivot, double zPivot) {
@@ -405,7 +493,10 @@ public abstract class AStateVecs {
         }
 
         public Helix getHelix(double xref, double yref) {
-            StateVec vec = new StateVec(0, xref, yref, 0, this);
+            StateVec vec = new StateVec(0);
+            vec.copyStateOnly(this);
+            vec.k = 0;
+            vec.setPivot(xref, yref, 0);
 
             int turningSign = (int) Math.signum(vec.kappa) * KFitter.polarity; 
             double bfield   = 1 / vec.alpha / lightVel;

@@ -10,80 +10,73 @@ import org.jlab.clas.tracking.kalmanfilter.AStateVecs;
  */
 public class MeasVecs extends AMeasVecs {
 
+    private AStateVecs.StateVec _svPlus = null;
+    private AStateVecs.StateVec _svMinus = null;
+    private AStateVecs _cachedSvOwner = null;
+
     @Override
     public double[] H(AStateVecs.StateVec stateVec, AStateVecs sv, MeasVec mv, Swim swimmer) {
-        AStateVecs.StateVec SVplus  = sv.new StateVec(stateVec.k);
-        AStateVecs.StateVec SVminus = sv.new StateVec(stateVec.k);
-        
-        delta_d_a[0]=2*sqrt_epsilon*(stateVec.d_rho+1);
-        delta_d_a[1]=2*sqrt_epsilon*(stateVec.phi0+1);
-        delta_d_a[2]=2*sqrt_epsilon*(stateVec.kappa+1);
-        delta_d_a[3]=2*sqrt_epsilon*(stateVec.dz+1);
-        delta_d_a[4]=2*sqrt_epsilon*(stateVec.tanL+1);
-//        delta_d_a[0]=2*Math.sqrt(sv.forwardCov.get(stateVec.k).covMat[0][0]);
-//        delta_d_a[1]=2*Math.sqrt(sv.forwardCov.get(stateVec.k).covMat[1][1]);
-//        delta_d_a[2]=2*Math.sqrt(sv.forwardCov.get(stateVec.k).covMat[2][2]);
-//        delta_d_a[3]=2*Math.sqrt(sv.forwardCov.get(stateVec.k).covMat[3][3]);
-//        delta_d_a[4]=2*Math.sqrt(sv.forwardCov.get(stateVec.k).covMat[4][4]);
-//            System.out.println("calculating H");
-        
-        for(int i = 0; i < Hval.length; i++)
-            Hval[i] = 0;
-        
-        for(int i = 0; i < getDelta_d_a().length; i++) {
-//            System.out.println("initial statevec");sv.printlnStateVec(stateVec);
-            SVplus.copy(stateVec);
-            SVminus.copy(stateVec);
-//            System.out.println("SVplus before shift");sv.printlnStateVec(SVplus);
-            if(i ==0) {
-                SVplus.d_rho = SVplus.d_rho + getDelta_d_a()[i] / 2.;
-                SVminus.d_rho = SVminus.d_rho - getDelta_d_a()[i] / 2.;
+        if (_cachedSvOwner != sv) {
+            _cachedSvOwner = sv;
+            _svPlus = sv.new StateVec(stateVec.k);
+            _svMinus = sv.new StateVec(stateVec.k);
+        }
+        final AStateVecs.StateVec SVplus  = _svPlus;
+        final AStateVecs.StateVec SVminus = _svMinus;
+        final double[] dda = this.delta_d_a;
+        final double twoSqrtEps = 2.0 * sqrt_epsilon;
+        dda[0] = twoSqrtEps * (stateVec.d_rho + 1.0);
+        dda[1] = twoSqrtEps * (stateVec.phi0 + 1.0);
+        dda[2] = twoSqrtEps * (stateVec.kappa + 1.0);
+        dda[3] = twoSqrtEps * (stateVec.dz + 1.0);
+        dda[4] = twoSqrtEps * (stateVec.tanL + 1.0);
+
+        final boolean doRollBack = (swimmer != null && !sv.straight);
+        final int svk = stateVec.k;
+        final int mvk = mv.k;
+
+        for (int i = 0; i < 5; i++) {
+            SVplus.copyStateOnly(stateVec);
+            SVminus.copyStateOnly(stateVec);
+            final double halfD = dda[i] * 0.5;
+            switch (i) {
+                case 0:
+                    SVplus.d_rho += halfD;
+                    SVminus.d_rho -= halfD;
+                    break;
+                case 1:
+                    SVplus.phi0 += halfD;
+                    if (Math.abs(SVplus.phi0) > Math.PI) SVplus.phi0 -= Math.signum(SVplus.phi0) * 2.0 * Math.PI;
+                    SVminus.phi0 -= halfD;
+                    if (Math.abs(SVminus.phi0) > Math.PI) SVminus.phi0 -= Math.signum(SVminus.phi0) * 2.0 * Math.PI;
+                    break;
+                case 2:
+                    SVplus.kappa += halfD;
+                    SVminus.kappa -= halfD;
+                    break;
+                case 3:
+                    SVplus.dz += halfD;
+                    SVminus.dz -= halfD;
+                    break;
+                case 4:
+                    SVplus.tanL += halfD;
+                    SVminus.tanL -= halfD;
+                    break;
             }
-            if(i ==1) {
-                SVplus.phi0 = SVplus.phi0 + getDelta_d_a()[i] / 2.;
-                if(Math.abs(SVplus.phi0)>Math.PI) SVplus.phi0 -= Math.signum(SVplus.phi0)*2*Math.PI;
-                SVminus.phi0 = SVminus.phi0 - getDelta_d_a()[i] / 2.;
-                if(Math.abs(SVminus.phi0)>Math.PI) SVminus.phi0 -= Math.signum(SVminus.phi0)*2*Math.PI;
-            }
-            if(i ==2) {
-                SVplus.kappa = SVplus.kappa + getDelta_d_a()[i] / 2.;
-                SVminus.kappa = SVminus.kappa - getDelta_d_a()[i] / 2.;
-            }
-            if(i ==3) {
-                SVplus.dz = SVplus.dz + getDelta_d_a()[i] / 2.;
-                SVminus.dz = SVminus.dz - getDelta_d_a()[i] / 2.;
-            }
-            if(i ==4) {
-                SVplus.tanL = SVplus.tanL + getDelta_d_a()[i] / 2.;
-                SVminus.tanL = SVminus.tanL - getDelta_d_a()[i] / 2.;
-            }
-//            System.out.println("after shift " + getDelta_d_a()[i] / 2.);sv.printlnStateVec(SVplus);
-            SVplus.updateFromHelix();
-            SVminus.updateFromHelix();
-//            System.out.println("after recalculation " + getDelta_d_a()[i] / 2.);sv.printlnStateVec(SVplus);
-//            sv.printlnStateVec(SVminus);
-            // if using swimmer, roll-back by few mm before the measurement surface
-            if(swimmer!= null && !sv.straight) {
+            // rollBack/toDoca immediately call updateFromHelix() — skip dead first updateFromHelix()!
+            if (doRollBack) {
                 SVplus.rollBack(rollBackAngle);
                 SVminus.rollBack(rollBackAngle);
-            }
-            else {
+            } else {
                 SVplus.toDoca();
                 SVminus.toDoca();
             }
-            
-            //SVplus.updateFromHelix();
-            //SVminus.updateFromHelix();
-            sv.setStateVecPosAtMeasSite(SVplus,  mv, null);
-            sv.setStateVecPosAtMeasSite(SVminus, mv, null);
-//            sv.printlnStateVec(SVplus);
-//            sv.printlnStateVec(SVminus);
-            Hval[i] = (this.h(stateVec.k, SVplus) - this.h(stateVec.k, SVminus)) / getDelta_d_a()[i] ;
-//            System.out.println(i + " " + getDelta_d_a()[i] + " " + this.h(stateVec.k, SVplus) + " " + this.h(stateVec.k, SVminus) + " " + Hval[i]);
+            // h() only uses (k, x, y, z) — skip unused pivotTransform()!
+            if (sv.getStateVecPosAtMeasSite(SVplus, mv, null)) SVplus.k = mvk;
+            if (sv.getStateVecPosAtMeasSite(SVminus, mv, null)) SVminus.k = mvk;
+            Hval[i] = (this.h(svk, SVplus) - this.h(svk, SVminus)) / dda[i];
         }
-//            System.out.println("done with H");
-       
         return Hval;
     }
-    
+
 }

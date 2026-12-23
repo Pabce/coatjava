@@ -71,6 +71,8 @@ public class FMTEngine extends ReconstructionEngine {
 
     @Override
     public boolean processDataEvent(DataEvent event) {
+        if (!event.hasBank("FMT::adc")) return true;
+
         // Initial setup.
         if(debug) System.out.println("\nNew event");
         

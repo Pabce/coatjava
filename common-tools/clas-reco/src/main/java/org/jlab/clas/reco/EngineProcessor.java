@@ -30,6 +30,7 @@ public class EngineProcessor {
     private final Map<String,ReconstructionEngine>  processorEngines = new LinkedHashMap<>();
     private static final Logger LOGGER = Logger.getLogger(EngineProcessor.class.getPackage().getName());
     private boolean updateDictionary = true;
+    private int compressionType = Integer.getInteger("warp.hipo.compression", 1);
     private SchemaFactory banksToKeep = null;
     private final List<String> schemaExempt = Arrays.asList("RUN::config","DC::tdc");
 
@@ -270,7 +271,7 @@ public class EngineProcessor {
             
             int eventCounter = 0;
             HipoDataSync   writer = new HipoDataSync();
-            writer.setCompressionType(2);
+            writer.setCompressionType(this.compressionType);
 
             // this doesn't work (before or after "open"):
             //if (this.banksToKeep != null)
@@ -330,6 +331,7 @@ public class EngineProcessor {
         parser.addOption("-u","true","update dictionary from writer ? ");
         parser.addOption("-d","1","Debug level [0 - OFF, 1 - ON/default]");
         parser.addOption("-S",null,"schema directory");
+        parser.addOption("-z", String.valueOf(Integer.getInteger("warp.hipo.compression", 1)), "HIPO compression type [0=none, 1=LZ4-fast, 2=LZ4-HC]");
         parser.setDescription("previously known as notsouseful-util");
 
         parser.parse(args);
@@ -351,6 +353,7 @@ public class EngineProcessor {
 
         String update = parser.getOption("-u").stringValue();
         if(update.contains("false")==true) proc.updateDictionary = false;
+        proc.compressionType = parser.getOption("-z").intValue();
 
         if(!yamlFileName.equals("0")) {
             ClaraYaml yaml = new ClaraYaml(yamlFileName);

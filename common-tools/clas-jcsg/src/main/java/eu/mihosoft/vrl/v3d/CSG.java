@@ -95,6 +95,7 @@ import org.jlab.geometry.prim.Line3d;
 public class CSG {
 
     private List<Polygon> polygons;
+    private transient volatile double[] cachedAABB = null;
     private static OptType defaultOptType = OptType.NONE;
     private OptType optType = null;
     private PropertyStorage storage;
@@ -989,6 +990,33 @@ public class CSG {
 
         this.polygons.stream().forEach(
                 p -> p.transform(transform));
+        this.cachedAABB = null;
+    }
+
+    public double[] getAABB() {
+        double[] b = this.cachedAABB;
+        if (b != null) return b;
+        if (polygons == null || polygons.isEmpty()) {
+            b = new double[]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        } else {
+            double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+            double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+            for (int pi = 0, pn = polygons.size(); pi < pn; pi++) {
+                List<Vertex> verts = polygons.get(pi).vertices;
+                for (int vi = 0, vn = verts.size(); vi < vn; vi++) {
+                    Vector3d pos = verts.get(vi).pos;
+                    if (pos.x < minX) minX = pos.x;
+                    if (pos.y < minY) minY = pos.y;
+                    if (pos.z < minZ) minZ = pos.z;
+                    if (pos.x > maxX) maxX = pos.x;
+                    if (pos.y > maxY) maxY = pos.y;
+                    if (pos.z > maxZ) maxZ = pos.z;
+                }
+            }
+            b = new double[]{minX, maxX, minY, maxY, minZ, maxZ};
+        }
+        this.cachedAABB = b;
+        return b;
     }
 
     // TODO finish experiment (20.7.2014)

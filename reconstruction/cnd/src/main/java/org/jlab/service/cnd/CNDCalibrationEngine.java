@@ -58,6 +58,8 @@ public class CNDCalibrationEngine extends ReconstructionEngine {
 
 	@Override
 	public boolean processDataEvent(DataEvent event) {
+        if (!event.hasBank("CND::adc") || !event.hasBank("CND::tdc")) return true;
+
 
             
             if (!event.hasBank("RUN::config")) {
