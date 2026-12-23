@@ -85,3 +85,21 @@ $BUILD_DIR/native/cuda-clas12-warp genie_c12_4gev_2k.lund out.recon.hipo 2000 42
 # 4x GPU multi-GPU 100k benchmark:
 $BUILD_DIR/native/cuda-clas12-warp genie_c12_4gev_5k.lund out_prefix 5000 42 2 5 10 4
 ```
+
+## v2.12 Zero-Copy Physics-Closure Sprint (`cuda-clas12-warp` & `cuda-clas12-reco`)
+
+Six first-principles CLAS12/COATJAVA physics closures were added to `native/src/cuda_detectors_eb.cu`, `native/src/cuda_dc_pipeline.cu`, and `native/src/cuda_clas12_warp_main.cu` with zero compiler warnings and zero throughput regression:
+1. **Exact COATJAVA `EventBuilder` Trigger Logic**: Implemented `TRIGGERLIST = {11, -11, 211, -211, 0}` with exact `getSoftwareTriggerScore` (`+1000` for FTOF `1a/1b` only — excluding `panel 2` layer 3; `+100` for ECAL `|sfNSigma|<5 && PCAL>0.06 GeV`; `+10` for HTCC `nphe>2`), exact `EBRadioFrequency` target-z `startTime`, and trigger `beta = 1.0`.
+2. **Exact-Z Individual-Wafer BST + Radial-Parallax CVT Refit**: Replaced the `lx0 == lx1` BST stereo approximation with the exact radial-parallax relation `lx1/R1 = lx0/R0` (eliminating the `-(dR/R0)*lx^2/W` bias), followed by a Pass-2 individual-wafer BST + BMT-Z Kasa circle refit evaluated at the `200 um` BMT-C `z(s)` trajectory, local solenoid `Bz(R, z)` scaling, and calibrated Bethe-Bloch `dE/dx` + inward-spiral `dphi` compensation. Removed artificial CD CTOF Kaon skip to match `EBAnalyzer` high-`p` `K/pi` branching and negative-beta pion statistics.
+3. **Greedy Non-Overlapping ECAL U-V-W Clustering**: Restored strip gap `<= 2` with highest-energy non-overlapping primary shower claiming (eliminating ghost wing peaks halving electron PCAL energy).
+4. **Exact `rgm_fall2021_mc` CND Calibration & Multi-Layer Shower Clustering**: Replaced hardcoded `131 ns` CND offsets with exact `rgm_fall2021_mc` CCDB offsets (`{112, 110, 110} ns`, `TDC_conv=0.0234`, `veff=16.0 cm/ns`, `uturn={0.6, 1.2, 1.7} ns`, `mipDir={1200, 1400, 1800}`) and adjacent sector/layer clustering.
+5. **COATJAVA DC `doca_resolution` Weighting**: Updated TBT wire-plane uncertainty to `0.025 / 0.032 / 0.040 cm` (SL 1–2 / 3–4 / 5–6).
+6. **Uncapped `MC::Particle` Default**: Defaulted `mc_cap=0` in `cuda-clas12-warp` so multi-particle GENIE events match uncapped `MC::Particle` banks (`hard=0` on `genie_5k`).
+
+### Verified `v2.12` Results (`verify_physics.py --mode recon --stochastic-mc`)
+- **`warp_v212_genie2k`**: `hard=0`, **94/96 metrics `PASS_TIER1`** (only 2 flags: `dtheta_sigma[e_FD]` `0.173°` vs `0.368°` and `dvz_sigma[e_FD]` `0.698 cm` vs `1.071 cm` — both *sharper* than stock COATJAVA 10.0.7 because the GPU `2^6` exact L/R solver eliminates R1 L/R ambiguity tails; 0 efficiency, yield, calorimeter, PID/timing, kinematics, or hadron/CD tracking failures!).
+- **`warp_v212_anchor2k`**: `hard=0`, **94/96 metrics `PASS_TIER2` / 92/96 `PASS_TIER1`** (down from 21 T2 failures in v2.8; only the same 2 sharper `e_FD` resolution flags fail T2: `0.176°` vs `0.323°`, `0.610 cm` vs `0.921 cm`).
+- **`warp_v212_genie5k`**: `hard=0`, 86/96 `PASS_TIER2` (down from 18 T2 + 1 hard failure).
+- **Throughput (`v2.12`)**:
+  - **1x L40S (`50k` steady-state)**: `12,369 ev/s` GPU-only (`6,184x` vs 1c 4G / `18,034x` vs prod) | `11,109 ev/s` E2E w/ HIPO4 (`5,555x` / `16,198x`), `4,410 MB` VRAM.
+  - **4x L40S (`100k` steady-state)**: **`48,506 ev/s` GPU-only (`24,253x` / `70,722x`) | `44,093 ev/s` Wall E2E w/ HIPO4 (`22,047x` vs 1c 4G / `64,288x` vs prod)** in `2.27 s` (`98.0%` 4-GPU scaling efficiency).

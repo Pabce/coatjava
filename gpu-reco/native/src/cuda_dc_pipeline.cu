@@ -264,7 +264,7 @@ __global__ void k_dc_select_and_seed_hb(
     int8_t cls = cls_out[tid];
     if (cls != 1 && cls != 2) return;
     float prob = cls_probs[tid * 3 + cls];
-    if (prob < (combo_meta[tid].missing_sl < 0 ? 0.45f : 0.50f)) return;
+    if (prob < (combo_meta[tid].missing_sl < 0 ? 0.45f : 0.52f)) return;
 
     const DCComboMeta& cm = combo_meta[tid];
     int ev = cm.ev, sec = cm.sec;
@@ -279,7 +279,7 @@ __global__ void k_dc_select_and_seed_hb(
         int8_t ocls = cls_out[j];
         if (ocls != 1 && ocls != 2) continue;
         float oprob = cls_probs[j * 3 + ocls];
-        if (oprob < (combo_meta[j].missing_sl < 0 ? 0.45f : 0.50f)) continue;
+        if (oprob < (combo_meta[j].missing_sl < 0 ? 0.45f : 0.52f)) continue;
         // Prefer 6-SL over 5-SL when probabilities are close, else higher prob
         const DCComboMeta& o = combo_meta[j];
         float score_me = prob + (cm.missing_sl < 0 ? 0.05f : 0.0f);
@@ -391,7 +391,7 @@ __global__ void k_dc_select_and_seed_hb(
             ++nM;
         }
     }
-    if (nM < 12) return;
+    if (nM < 18) return;
 
     int tidx = atomicAdd(n_fd_trks, 1);
     if (tidx >= max_fd_trks) return;
@@ -540,7 +540,7 @@ __global__ void k_dc_prep_tbt(
         // Projected wire-plane perp coordinate along H0*x + H1*y - (H0*x0 + H1*y0)
         // Note: ho.traj_h0[k] = h_trk_wire = signed distance from wire to HB track!
         h_perp[k] = ho.traj_h0[k];
-        float sig = (sl < 2) ? 0.030f : ((sl < 4) ? 0.035f : 0.040f);
+        float sig = (sl < 2) ? 0.025f : ((sl < 4) ? 0.032f : 0.040f);
         in.meas[k].unc0 = sig * sig;
     }
 
@@ -601,7 +601,7 @@ __global__ void k_dc_prep_tbt(
             float ba = bSy / (float)nk, bb = bSzy * invSzz;
             for (int j = 0; j < nk; ++j) {
                 float r = fabsf(bys[j] - (ba + bb * zs[j]));
-                if (r > 0.14f) in.meas[ks[j]].unc0 *= 25.0f; // downweight delta-ray outlier hit!
+                if (r > 0.30f) in.meas[ks[j]].unc0 *= 9.0f; // only extreme delta-ray outliers
             }
         }
     }
@@ -661,7 +661,7 @@ __global__ void k_dc_swim_surfaces(
 
     const DCTrackOutput& to = tb_out[idx];
     FDTrackCand& fc = fd_trks[tb_map[idx]];
-    if (to.fit_failed || isnan(to.chi2) || fabs(to.Q0) < 0.04 || fabs(to.Q0) > 15.0) return;
+    if (to.fit_failed || isnan(to.chi2) || to.ndf < 10 || (to.chi2 / (double)to.ndf) > 150.0 || fabs(to.Q0) < 0.04 || fabs(to.Q0) > 12.0) return;
 
     int sec = fc.sec;
     int sec0 = sec - 1;

@@ -39,7 +39,7 @@ static std::vector<LundEvent> read_lund_inline(const std::string& path, int max_
     return out;
 }
 
-static void build_host_mc_header(const std::vector<LundEvent>& lunds, int nEv, HostRawBatch& h, int mc_cap = 10) {
+static void build_host_mc_header(const std::vector<LundEvent>& lunds, int nEv, HostRawBatch& h, int mc_cap = 0) {
     h = {};
     h.view.n_events = nEv;
     h.run.assign(nEv, 11);
@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     uint64_t seed = (argc >= 5) ? std::strtoull(argv[4], nullptr, 10) : 42ULL;
     int kf_mode   = (argc >= 6) ? std::atoi(argv[5]) : 2;
     int repeats   = (argc >= 7) ? std::atoi(argv[6]) : 1;
-    int mc_cap    = (argc >= 8) ? std::atoi(argv[7]) : 10;
+    int mc_cap    = (argc >= 8) ? std::atoi(argv[7]) : 0;
     int n_gpus    = (argc >= 9) ? std::atoi(argv[8]) : 1;
 
     int dev_cnt = 0;
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         double gpu_ev_s = nEv / (avg_gpu * 1e-3);
         double e2e_ev_s = nEv / (e2e_batch_ms * 1e-3);
         std::printf("\n================================================================================\n");
-        std::printf("[CUDA-CLAS12-WARP v2.8 ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
+        std::printf("[CUDA-CLAS12-WARP v2.12 ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
                     prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0*1024.0*1024.0));
         std::printf("  Batch: %d ev x %d = %d total events | Init=%.1fms | Peak VRAM=%.0f MB\n",
                     nEv, repeats, nEv * repeats, init_ms, vram_mb);
@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
     double wall_e2e_ms = wall_run_ms + lund_ms;
     double wall_ev_s = total_ev / (wall_e2e_ms * 1e-3);
     std::printf("\n================================================================================\n");
-    std::printf("[CUDA-CLAS12-WARP v2.8 MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
+    std::printf("[CUDA-CLAS12-WARP v2.12 MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
                 n_gpus, prop.name, prop.major, prop.minor);
     std::printf("  Total: %ld events (%d GPUs x %d ev x %d batches) | Init+Warmup=%.1fms | Peak VRAM/GPU=%.0f MB\n",
                 total_ev, n_gpus, nEv, repeats, wall_init_ms, max_vram);
