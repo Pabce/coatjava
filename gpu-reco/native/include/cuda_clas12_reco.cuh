@@ -24,6 +24,8 @@ struct DCSegment {
     float x_mid, y_mid, z_mid;
     int16_t wires[6];    // 1-based wire per layer 0..5 (0 = missing)
     int16_t tdcs[6];     // raw TDC per layer 0..5
+    int16_t wires2[6];   // optional adjacent double-hit wire (0 = none)
+    int16_t tdcs2[6];    // optional adjacent double-hit TDC
     uint8_t n_hits;
 };
 
@@ -52,6 +54,8 @@ struct FDTrackCand {
     int8_t  hit_sl[36];
     int8_t  hit_lay[36];
     int16_t hit_wire[36];
+    int16_t hit_wire2[36];
+    int16_t hit_tdc2[36];
 };
 
 struct CDTrackCand {

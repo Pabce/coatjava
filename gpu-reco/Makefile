@@ -25,6 +25,7 @@ WARP_BIN      := $(BUILD_DIR)/native/cuda-clas12-warp
 OBJ_DIR       := $(BUILD_DIR)/native/obj
 JAVA_CLS_DIR  := $(BUILD_DIR)/java_classes
 
+HEADERS       := $(wildcard include/*.cuh native/include/*.cuh native/include/*.h native/include/*.hpp)
 COMMON_INC    := -Iinclude -Inative/include -I$(HIPO_INC)
 
 NATIVE_CU_SRCS := \
@@ -62,20 +63,20 @@ $(OVERLAY_JAR): $(shell find java -name '*.java') | $(JAVA_CLS_DIR)
 # ---- Barrel 2: 100% Native C++17/CUDA HIPO4 Reconstruction Engine (ZERO JVM!) ----
 native: $(NATIVE_LIB) $(NATIVE_BIN)
 
-$(OBJ_DIR)/cuda_magfield.o: src/cuda_magfield.cu | $(OBJ_DIR)
+$(OBJ_DIR)/cuda_magfield.o: src/cuda_magfield.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
-$(OBJ_DIR)/cuda_dc_kf.o: src/cuda_dc_kf.cu | $(OBJ_DIR)
+$(OBJ_DIR)/cuda_dc_kf.o: src/cuda_dc_kf.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
-$(OBJ_DIR)/cuda_mltd.o: src/cuda_mltd.cu | $(OBJ_DIR)
+$(OBJ_DIR)/cuda_mltd.o: src/cuda_mltd.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
-$(OBJ_DIR)/cuda_dc_pipeline.o: native/src/cuda_dc_pipeline.cu | $(OBJ_DIR)
+$(OBJ_DIR)/cuda_dc_pipeline.o: native/src/cuda_dc_pipeline.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
-$(OBJ_DIR)/cuda_detectors_eb.o: native/src/cuda_detectors_eb.cu | $(OBJ_DIR)
+$(OBJ_DIR)/cuda_detectors_eb.o: native/src/cuda_detectors_eb.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
-$(OBJ_DIR)/clas12_reco_gpu_api.o: native/src/clas12_reco_gpu_api.cu | $(OBJ_DIR)
+$(OBJ_DIR)/clas12_reco_gpu_api.o: native/src/clas12_reco_gpu_api.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
 
-$(OBJ_DIR)/hipo_batch_io.o: native/src/hipo_batch_io.cpp | $(OBJ_DIR)
+$(OBJ_DIR)/hipo_batch_io.o: native/src/hipo_batch_io.cpp $(HEADERS) | $(OBJ_DIR)
 	$(CXX) -O3 -std=c++17 $(COMMON_INC) -c $< -o $@
 
 $(OBJ_DIR)/reco_dlink.o: $(NATIVE_OBJS)

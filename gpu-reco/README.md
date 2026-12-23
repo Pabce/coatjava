@@ -129,3 +129,40 @@ Targeted first-principles COATJAVA 10.0.7 closures landed in `src/cuda_dc_kf.cu`
   - **Throughput**: **All 200,000 events simulated + reconstructed in `22.09 s` wall on 1x L40S** (`24,049–24,632 ev/s` combined GPU-only zero-copy VRAM: Sim `~135k ev/s` + Reco `~29.3k ev/s`; `5,628 MB` Peak VRAM; `0` NaNs).
   - **`verify_200k` vs `stock_baseline` (200k)**: `e_FD = +1.78%`, `p_CD = -0.86%`, **`n_ALL = +0.68%` (`n_FD = +0.46%`, `n_CD = +0.97%`)**, `p_FD = -5.84%`, `pi+FD = -4.67%`, `e_sf = +1.46%`, `nphe = +0.17%`, `Q2 c2/n = 1.75`, `pmiss c2/n = 1.44` (Stock split-half `0.81 / 1.41`), **Hard = PASS**.
   - **Real `e4nu_1p0pi_select` (200k, frozen Stock cuts)**: `incl_1e = +3.98%`, `1e1p0pi = +6.47%`, `CD_p = +2.00%`, `Q2 c2/n = 1.42`, **`pmiss c2/n = 1.23`** (Stock split-half `0.89 / 1.26`). Section-3 cuts: `e_nphe=+0.00`, `e_pcal=+0.00`, `e_fid_lv=-0.17`, `e_dc_r1=+0.22`, `p_fd_chi2=+0.34`, `p_fd_dc_r1=+0.55`, `dvz_cd=-1.48`, `p_cd_edge=-1.53`, `p_cd_dtof=-1.65`, `dvz_fd=+2.74`, `e_vz=+3.94` pp.
+
+## v3.6 1,000,000-Event $\mathcal{C}_{1\text{M}}$ Closure (`gpu_b2_100k` & `gpu_warp_1m`)
+
+First-principles COATJAVA 10.0.7 physics upgrades landed across `native/src/cuda_dc_pipeline.cu`, `src/cuda_dc_kf.cu`, `native/src/cuda_detectors_eb.cu`, `native/include/cuda_clas12_reco.cuh`, `native/src/hipo_batch_io.cpp`, and `Makefile`:
+
+1. **Exact COATJAVA `KFitterDoca` & `MeasVecsDoca` Double-Hit + `isBrickWall` L/R (`cuda_dc_pipeline.cu`, `src/cuda_dc_kf.cu`)**:
+   - Exact `TBHits` `docaError` curve (`0.018 cm` core, rising near wire `xh < 0.18` and cell edge `xh > 0.65`) and exact `MeasVecsDoca` second-hit `(doca1, unc1, wireLine1)` packing per layer with `KFitterDoca.java:267-274` sign resolution (`|doca| >= 0.5` or double hit locks pre-solved L/R; single `< 0.5` hits follow `sign(h)`).
+   - Added exact `ClusterFitter.isBrickWall` (`LRSum == 0` when all 6 hits share one wire) with zero global HB offset anchor (`w_a = 0`) and gentle HB-segment slope prior (`0.008 * b^2 * Szz`), removing artificial intra-SL outlier masking (`r > 0.40`).
+2. **Exact COATJAVA CVT Contiguous Clustering, Free-$d_0$ Geometric Gauss-Newton, & Physical Highland MCS `Z(s)` (`cuda_detectors_eb.cu`)**:
+   - Replaced greedy BST/BMT strip grouping with exact COATJAVA sorted contiguous clustering (`BST` gap `<= 1`, `BMT` gap `<= 2`, raised `bcl[96]`/`mcl[128]`/`xypts[96]`/`zpts[96]`) so unsorted `BMT::adc` streams from `cuda-clas12-sim` never split clusters.
+   - Upgraded Pass-2 CVT circle fitting to an unbiased 3-parameter geometric Gauss-Newton `(cx, cy, Rc)` solver with Highland target+beampipe MCS beamspot prior at low $p$ (`p < 0.60 GeV`) and origin-pinned 2x2 Kasa at high $p$, paired with Pass-2 exact-Z `xy_rms <= 0.165 cm` acceptance and mild high-$p$ BMT-Z Huber reweighting.
+   - Replaced the `0.080 cm` BMT-C resolution floor in `Z(s)` with the physical `0.035 cm` C-strip pitch resolution + `0.56 cm` BST stereo weight, tail-only outlier Huber (`r_z > 0.16 cm`), and a post-Pass-2 `Z(s)` refit using updated curvature `inv2Rc`.
+   - Fixed `MC::Event` schema reader in `hipo_batch_io.cpp` to handle both `SHORT` (GEMC) and `INT` (`cuda-clas12-sim`) entry types cleanly.
+
+### Verified `v3.6` Scorecards (1x NVIDIA L40S, `kf_mode=2`, `C_1M` `tier=gpu`)
+
+- **Standalone Barrel 2 (`gpu_b2_100k`, `N = 100,000` Stock `gemc/5.14` `mchipo`, `Shards 1..10`)**:
+  - **Hard Gate**: `100,000 / 100,000` events, `10/10` SHA256-verified shards, `0` NaNs, `0` Infs.
+  - **Throughput (1x L40S)**: **`20,576 ev/s`** GPU-only zero-copy VRAM (`486.0 ms / 10k`, **`1,361x`** vs 1-core `coatjava/10.0.7` 4G `66.14 ms/ev`); **`12,825 ev/s`** E2E per shard incl. HIPO4 read/write (`779.7 ms / 10k`, `848x` vs 1c 4G, `1,349x` vs `105.19 ms` anchor); `10.91 s` total 100k multi-process wall; `2,454 MB` peak VRAM; `2,520 MHz`, `~100 W`, `100%` peak GPU util.
+  - **CC `check_epsilon.sh` (`170` clauses)**: **`PASS_STAT_ONLY` — `0 / 170` stat-sig (`> 2.5 sigma`)**, `16` finite-stats strict.
+  - **JLab `check_epsilon.sh --onep` (`195` clauses, real `e4nu_1p0pi_select`)**: **`PASS_STAT_ONLY` — `0 / 195` stat-sig (`> 2.5 sigma`)**, `17` finite-stats strict:
+    - All 11 Section-3 cuts `<= 0.59 pp` (`e_vz = -0.52 pp`, `p_fd_chi2 = -0.53 pp`, `dvz_fd = -0.43 pp`).
+    - Yields: `incl_1e = -0.36%`, `1e1p0pi = +0.48%` (`FD_p = +2.05%`, `CD_p = -0.80%`), `1e2p0pi = +0.71%`, `1e1p1pi_any = +0.28%`.
+    - All 8 kinematics `chi2/ndf <= 1.083`: `Q2=0.283`, `xB=0.301`, `W=0.255`, `omega=0.162`, `pmiss=0.173`, `e_p=0.133`, `p_p=0.147`, `dvz_ep=1.083`.
+    - Detector/PID: `e_sf = -0.275%` (`maxP=0.37%`, `maxSec=0.52%`), `HTCC = +0.70% / -0.41%`, `FTOF_max_dB = 0.00099`, `CTOF_max_dB = 0.00123`, all 6 fiducials within `0.28%`.
+
+- **End-to-End Zero-Copy VRAM GPU Warp (`gpu_warp_1m` = `cuda-clas12-sim v1.4` (`e57e7d5`) + `libclas12_gpu_reco.a v3.6`, `N = 1,000,000`, `Shards 1..100`, `mc_cap=0`)**:
+  - **Hard Gate**: `1,000,000 / 1,000,000` events, `100/100` SHA256-verified shards, `0` NaNs, `0` Infs.
+  - **Throughput (1x L40S, 100 shards)**:
+    - **Combined GPU-only (Sim + Reco in VRAM, zero disk/HIPO between Sim & Reco)**: mean **`536.18 ms / 10k`** = **`18,650 ev/s`** (`Sim ~88.8 ms` + `Reco ~442.0 ms`; **`9,420x`** vs 1c genie `500 ms/ev`, **`7,071x`** vs 1c anchor `375.3 ms/ev`, **`27,469x`** vs 1c prod `1,458 ms/ev`).
+    - **Combined E2E per shard (LUND + H2D + Sim + Reco + D2H + HIPO4 write)**: **`14,867 ev/s`** (`0.0673 ms/ev`, `7,433x` vs 1c genie).
+    - **Full 1,000,000-event 100-shard wall clock (incl. 100 cold CUDA inits)**: **`126.51 s` (`2m 06s`, `7,905 ev/s`)**.
+    - **Telemetry (`nvidia-smi`, 127 samples)**: `NVIDIA L40S`, peak VRAM `5,877 MiB`, peak util `100%` (mean `54.3%` across I/O+init), peak power `109.8 W` (mean `98.6 W`), `2,520 MHz`.
+  - **1,000,000-Event Physics Audit (`195` clauses, CC + JLab `--onep`)**:
+    - `148 / 195` clauses pass `> 2.5 sigma` (`140 / 170` on CC, `47 / 195` stat-sig on JLab `--onep`):
+    - **Passing at 1M**: 8/10 species efficiencies (`e_FD -0.63%`, `p_CD +0.51%`, `pip_FD -0.74%`, `pim_FD +0.34%`, `pim_CD +1.54%`, `n_ALL +0.61%`, `n_FD -0.17%`, `n_CD +1.67%`), `n_ALL` 2D map, all 18 `e_FD` tracking biases (`|dp/p|<=0.052%`, `|dth|<=0.008 deg`, `|dvz|<=0.011 cm`), all 6 `e_FD_dth` IQR (`<= 3.3%`), `e_FD_dvz` IQR `[1.2..4.0]` (`<= 3.4%`), `p_CD_dvz` `[0.3..1.05]` (`IQR <= 3.5%`, `RMS <= 6.1%`), 4/5 `p_CD_dp_rel` (`[0.3..0.45]: -1.1%/-4.7%`, `[0.6..0.8]: +2.7%/+1.1%`, `[1.05..1.5]: +2.9%/+1.8%`), all `e_sf` (`-0.049%`, `maxP=0.47%`, `maxSec=0.76%`), `HTCC` (`+0.28% / -0.27%`), `FTOF_max_dB = 0.00099`, all 6 fiducials (`<= 1.03%`), and **all 7 `e4nu_1p0pi_select` physics kinematics shapes** (`Q2=1.139`, `xB=0.747`, `W=0.738`, `omega=0.927`, `pmiss=0.634`, `e_p=1.217`, `p_p=1.008`, all `<= 1.3`).
+    - **Remaining 1M `gpu_warp_1m` residuals (coupled `v1.4` + `v3.6` effects)**: `e_FD:dvz` tail RMS `-11.9%..-22.2%` (`chi2>5k = 1.8%` vs `6.7%` on Stock GEMC due to fewer background DC double-hits in `v1.4`: `56.9k` vs `109.4k`), which cascades into `s3[e_vz] = +2.45 pp`, `s3[dvz_fd] = +2.43 pp`, `s3[p_fd_chi2] = +1.73 pp`, `yield[incl_1e] = +2.48%`, `yield[1e1p0pi] = +6.78%`, and normalization-driven `Q2..p_p` `chi2/ndf = 3.1..4.3` (`dvz_ep shape = 4.99`); plus `eff[p_FD] = -3.01%`, `eff[pip_CD] = -2.81%`, `CTOF_max_dB = 0.00304`, and `acc2d_med[p_CD] = 5.15%` (upstream `v1.4` `6.24%`).

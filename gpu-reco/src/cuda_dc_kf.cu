@@ -108,10 +108,10 @@ __device__ __forceinline__ RK4Deriv<Real> rk4_eval(
     Real dAy_dty = ty * Ay * invC2 + C * (-tx * By + (Real)2 * ty * Bx);
 
     k.dtxdtx = qv * (dAx_dtx * k.dxdtx + dAx_dty * k.dydtx);
-    k.dtxdty = qv * (dAx_dty * k.dxdty + dAx_dty * k.dydty);
+    k.dtxdty = qv * (dAx_dtx * k.dxdty + dAx_dty * k.dydty);
     k.dtxdq  = V_CONST * Ax + qv * (dAx_dtx * k.dxdq + dAx_dty * k.dydq);
     k.dtydtx = qv * (dAy_dtx * k.dxdtx + dAy_dty * k.dydtx);
-    k.dtydty = qv * (dAy_dty * k.dxdty + dAy_dty * k.dydty);
+    k.dtydty = qv * (dAy_dtx * k.dxdty + dAy_dty * k.dydty);
     k.dtydq  = V_CONST * Ay + qv * (dAy_dtx * k.dxdq + dAy_dty * k.dydq);
     return k;
 }
@@ -254,7 +254,8 @@ __device__ __noinline__ void transport_z(
             Real min_air = (Mode == 2) ? (Real)1.5 : (Real)2.5;
             stepSize = fmin(max_air, fmax(min_air, (Real)1.6 / (st.B + (Real)0.15)));
         } else {
-            if (fabs(st.B - BatMeas) < (Real)0.0001) stepSize *= (Real)2;
+            if (X0_cur < (Real)100.0 || fabs(st.B - BatMeas) > (Real)0.01) stepSize = (Real)1.0;
+            else if (fabs(st.B - BatMeas) < (Real)0.0001 && stepSize < (Real)4.0) stepSize *= (Real)2;
         }
         BatMeas = st.B;
     }
@@ -296,21 +297,17 @@ __device__ __noinline__ bool filter_single_hit(
     cov.c[13] -= invS * v3 * v4;
     cov.c[14] -= invS * v4 * v4;
 
-    Real innov;
-    if (Mode == 2) {
-        // Native TB pipeline solves exact per-SL 2^6 L/R signs beforehand; never flip |doca|<0.5!
-        innov = doca_meas - h;
+    // Exact COATJAVA KFitterDoca.java:267-274 sign resolution for ALL modes (Mode 0, 1, 2):
+    // Double hits & |doca|>=0.5 keep pre-solved L/R sign; single hits with |doca|<0.5 dynamically follow sign(h)!
+    Real signMeas, signH;
+    if (has_double_hit || fabs(doca_meas) >= (Real)0.5) {
+        signMeas = (doca_meas > (Real)0) ? (Real)1 : ((doca_meas < (Real)0) ? (Real)-1 : (Real)0);
+        signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
     } else {
-        Real signMeas, signH;
-        if (has_double_hit || !(fabs(doca_meas) < (Real)0.5 && !has_double_hit)) {
-            signMeas = (doca_meas > (Real)0) ? (Real)1 : ((doca_meas < (Real)0) ? (Real)-1 : (Real)0);
-            signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
-        } else {
-            signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
-            signMeas = signH;
-        }
-        innov = signMeas * fabs(doca_meas) - signH * fabs(h);
+        signH    = (h > (Real)0) ? (Real)1 : ((h < (Real)0) ? (Real)-1 : (Real)0);
+        signMeas = signH;
     }
+    Real innov = signMeas * fabs(doca_meas) - signH * fabs(h);
     Real scale = innov * invS;
 
     st.x  += v0 * scale;
@@ -412,7 +409,7 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
         int cap = is_tbt ? 16 : 8;
         if (max_iter > cap) max_iter = cap;
     } else if (Mode == 2) {
-        int cap = is_tbt ? 20 : 10;
+        int cap = is_tbt ? 30 : 10;
         if (max_iter > cap) max_iter = cap;
     }
     bool failed = false;
@@ -435,7 +432,7 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
         init_last_st = st; init_last_cov = cov;
         final_st = st; final_cov = cov;
         st = st0_init;
-        cov = (Mode == 2) ? init_prior_cov : cov0_init;
+        cov = cov0_init;
         has_final = true;
         if (isnan(init_chi2)) { outputs[tid].fit_failed = 1; return; }
     }
@@ -463,9 +460,7 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
                 }
             }
         }
-        if (Mode == 2 && is_tbt && iter == 1) {
-            filter_layer<Real, Mode>(trk.meas[0], st, cov, failed);
-        }
+        // Exact COATJAVA KFitterDoca: iter==1 filters k=1..nM-1 starting from transported cov0_init!
         for (int k = 0; k < nM - 1; ++k) {
             transport_z<Real, Mode>(mf, zb, trk.sector, (Real)trk.meas[k + 1].z, beta, st, cov);
             filter_layer<Real, Mode>(trk.meas[k + 1], st, cov, failed);

@@ -130,6 +130,16 @@ __global__ void k_dc_segments_and_combos(
                 if (best_w >= 0) {
                     seg.wires[ly] = (int16_t)(best_w + 1);
                     seg.tdcs[ly]  = best_t;
+                    // Exact COATJAVA ClusterFinder / MeasVecsDoca: preserve adjacent double-hit wire in same layer!
+                    int best_w2 = -1; int16_t best_t2 = 30000;
+                    for (int dw = -1; dw <= 1; dw += 2) {
+                        int cw2 = best_w + dw;
+                        if (cw2 >= w_start && cw2 < w_end) {
+                            int16_t t2 = sm_tdc[sl * 6 + ly][cw2];
+                            if (t2 < 30000 && t2 < best_t2) { best_t2 = t2; best_w2 = cw2; }
+                        }
+                    }
+                    if (best_w2 >= 0) { seg.wires2[ly] = (int16_t)(best_w2 + 1); seg.tdcs2[ly] = best_t2; }
                     const DCWireGeom& wg = cal.dc_wires[(sec * 36 + sl * 6 + ly) * 112 + best_w];
                     sum_w  += (float)(best_w + 1);
                     sum_z  += wg.z0;
@@ -436,10 +446,12 @@ __global__ void k_dc_select_and_seed_hb(
             ml.doca0 = 0.0f; ml.unc0 = unc;
             ml.x0_0 = wg.x0; ml.y0_0 = wg.y0; ml.ux0 = wg.ux; ml.uy0 = wg.uy;
             ml.doca1 = -99.0f; ml.unc1 = 1.0f;
-            fc.hit_tdc[nM]  = s.tdcs[ly];
-            fc.hit_sl[nM]   = (int8_t)sl;
-            fc.hit_lay[nM]  = (int8_t)(sl * 6 + ly);
-            fc.hit_wire[nM] = (int16_t)w;
+            fc.hit_tdc[nM]   = s.tdcs[ly];
+            fc.hit_sl[nM]    = (int8_t)sl;
+            fc.hit_lay[nM]   = (int8_t)(sl * 6 + ly);
+            fc.hit_wire[nM]  = (int16_t)w;
+            fc.hit_wire2[nM] = s.wires2[ly];
+            fc.hit_tdc2[nM]  = s.tdcs2[ly];
             ++nM;
         }
     }
@@ -548,7 +560,7 @@ __global__ void k_dc_prep_tbt(
     if (i >= n_hb) return;
 
     const DCTrackOutput& ho = hb_out[i];
-    if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 8000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) return;
+    if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 20000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) return;
 
     int tb_idx = atomicAdd(n_tb, 1);
     tb_map[tb_idx] = i;
@@ -560,17 +572,19 @@ __global__ void k_dc_prep_tbt(
     const float cell_sz[6] = {0.7722f, 0.7880f, 1.2614f, 1.3262f, 1.8424f, 1.9194f};
 
     in.is_tbt = 1;
-    in.max_iter = 20;
+    in.max_iter = (fabs(ho.Q0) > 0.70) ? 30 : 20;
     in.beta = 1.0;
     in.x = ho.x0; in.y = ho.y0; in.z = ho.z0;
     in.tx = ho.tx0; in.ty = ho.ty0; in.Q = ho.Q0;
 
     for (int k = 0; k < 25; ++k) in.cov[k] = 0.0;
-    in.cov[0]  = fmax(ho.cov0[0] * 10.0, 1.0);
-    in.cov[6]  = fmax(ho.cov0[6] * 10.0, 4.0);
-    in.cov[12] = fmax(ho.cov0[12] * 10.0, 0.01);
-    in.cov[18] = fmax(ho.cov0[18] * 10.0, 0.04);
-    in.cov[24] = fmax(ho.cov0[24] * 10.0, 0.05 * ho.Q0 * ho.Q0 + 0.01);
+    // Exact COATJAVA StateVecsDoca.initFromHB: free x,y,tx,ty (=1.0), tight Q prior (0.01/|Q|)^2!
+    double f4 = 0.01 / fmax(fabs(ho.Q0), 0.05);
+    in.cov[0]  = 1.0;
+    in.cov[6]  = 1.0;
+    in.cov[12] = 1.0;
+    in.cov[18] = 1.0;
+    in.cov[24] = f4 * f4;
 
     // First compute unsigned drift distance d[k] via EXACT polyFcnMac + CorrectForB with exact T0(sec,sl)!
     float doca_mag[36];
@@ -592,22 +606,42 @@ __global__ void k_dc_prep_tbt(
         // Projected wire-plane perp coordinate along H0*x + H1*y - (H0*x0 + H1*y0)
         // Note: ho.traj_h0[k] = h_trk_wire = signed distance from wire to HB track!
         h_perp[k] = ho.traj_h0[k];
-        float xh = d / fmaxf(cell_sz[sl], 0.5f);
-        float base_sig = (sl < 2) ? 0.022f : ((sl < 4) ? 0.026f : 0.030f);
-        float sig = base_sig * (1.0f + (xh < 0.15f ? 0.6f * (0.15f - xh) / 0.15f : 0.0f)
-                                     + (xh > 0.68f ? 4.0f * (xh - 0.68f) : 0.0f));
-        // Physically impossible HB wire offset (>1.35 cell widths) = delta-ray/wrong-wire hit -> zero weight!
-        if (fabsf(h_perp[k]) > 1.35f * cell_sz[sl]) {
+        // Exact COATJAVA TBHits docaError shape: 0.018 cm core, rising near wire (xh<0.18) & cell edge (xh>0.65)!
+        auto calc_doca_sig = [&](float dd) -> float {
+            float xh = dd / fmaxf(cell_sz[sl], 0.5f);
+            return 0.018f * (1.0f + (xh < 0.18f ? 0.9f * (0.18f - xh) / 0.18f : 0.0f)
+                                  + (xh > 0.65f ? 12.0f * (xh - 0.65f) * (xh - 0.65f) : 0.0f));
+        };
+        float sig = calc_doca_sig(d);
+        float h_cut_f = (fabs(ho.Q0) > 0.70) ? 1.48f : 1.72f;
+        if (fabsf(h_perp[k]) > h_cut_f * cell_sz[sl]) {
             in.meas[k].unc0 = 1e6f;
         } else {
             in.meas[k].unc0 = sig * sig;
         }
+        // Populate exact COATJAVA MeasVecsDoca double-hit (doca1, unc1, wireLine1) with exact geometric h_1 sign!
+        if (fc.hit_wire2[k] > 0 && in.meas[k].unc0 < 1e4f) {
+            float t2 = (float)fc.hit_tdc2[k] - tp.deltanm;
+            float d2 = dc_t2d_invert(t2, a_red, B, tp, cell_sz[sl], sl + 1);
+            float sig2 = calc_doca_sig(d2);
+            int w2_0 = fc.hit_wire2[k] - 1;
+            const DCWireGeom& wg2 = cal.dc_wires[(sec0 * 36 + (int)fc.hit_lay[k]) * 112 + w2_0];
+            float su = (wg2.uy >= 0.0f) ? 1.0f : -1.0f;
+            float H0 = -su * wg2.uy, H1 = su * wg2.ux;
+            float h_1 = h_perp[k] + H0 * (in.meas[k].x0_0 - wg2.x0) + H1 * (in.meas[k].y0_0 - wg2.y0);
+            if (fabsf(h_1) <= h_cut_f * cell_sz[sl]) {
+                in.meas[k].x0_1 = wg2.x0; in.meas[k].y0_1 = wg2.y0;
+                in.meas[k].ux1  = wg2.ux; in.meas[k].uy1  = wg2.uy;
+                in.meas[k].unc1 = sig2 * sig2;
+                in.meas[k].doca1 = ((h_1 >= 0.0f) ? 1.0f : -1.0f) * d2;
+            }
+        }
     }
 
-    // Exact per-superlayer 2^nh (<= 64) L/R ambiguity solver!
-    // For each SL, try all sign combinations s_j in {-1, +1} on (h_perp[j] - s_j*d[j]) vs z_j:
-    // Because the true track is locally linear across the 6 layers of a superlayer (d_wire - h_HB = a + b*(z - z_mean)),
-    // the exact L/R pattern has residual ~ 0.03 cm while a flipped sign jumps by 2*d ~ 0.6 cm!!
+    // Exact COATJAVA 10.0.7 per-superlayer 2^nk L/R solver (ClusterFitter.isBrickWall + HB segment slope):
+    //   1) isBrickWall (ClusterFitter.java:251-258): if nk==6 and all 6 hits share the same wire, require LRSum==0!
+    //   2) Residual ys[j] = sgn*doca - h_perp with ZERO global offset anchor (w_a = 0, matching COATJAVA)
+    //      and only a mild HB-segment slope prior (w_b * b^2 * Szz) against unphysical mirror reflections!
     for (int sl = 0; sl < 6; ++sl) {
         int ks[6]; int nk = 0;
         for (int k = 0; k < in.n_meas && nk < 6; ++k) {
@@ -621,8 +655,14 @@ __global__ void k_dc_prep_tbt(
             }
             continue;
         }
+        bool is_brick_wall = (nk == 6);
+        int w0_bw = fc.hit_wire[ks[0]];
         float zs[6], zm = 0.f;
-        for (int j = 0; j < nk; ++j) { zs[j] = in.meas[ks[j]].z; zm += zs[j]; }
+        for (int j = 0; j < nk; ++j) {
+            if (fc.hit_wire[ks[j]] != w0_bw) is_brick_wall = false;
+            zs[j] = in.meas[ks[j]].z;
+            zm += zs[j];
+        }
         zm /= (float)nk;
         float Szz = 0.f;
         for (int j = 0; j < nk; ++j) { zs[j] -= zm; Szz += zs[j] * zs[j]; }
@@ -632,38 +672,25 @@ __global__ void k_dc_prep_tbt(
         int best_mask = 0;
         float best_err = 1e30f;
         for (int mask = 0; mask < nmask; ++mask) {
-            float Sy = 0.f, Szy = 0.f;
-            float ys[6];
+            if (is_brick_wall && __popc(mask) != 3) continue;
+            float Sy = 0.f, Szy = 0.f, ys[6];
             for (int j = 0; j < nk; ++j) {
                 float sgn = ((mask >> j) & 1) ? 1.0f : -1.0f;
-                // Residual between signed measurement and HB trajectory should be a smooth line a + b*z!
                 ys[j] = sgn * doca_mag[ks[j]] - h_perp[ks[j]];
                 Sy += ys[j]; Szy += zs[j] * ys[j];
             }
             float a = Sy / (float)nk;
             float b = Szy * invSzz;
-            // Weak prior against wild slope deviation from HB (|b| > 0.08 rad)
-            float err = 0.25f * b * b * Szz + 0.02f * a * a;
+            float err = 0.008f * b * b * Szz;
             for (int j = 0; j < nk; ++j) {
                 float r = ys[j] - (a + b * zs[j]);
                 err += r * r;
             }
             if (err < best_err) { best_err = err; best_mask = mask; }
         }
-        float bSy = 0.f, bSzy = 0.f, bys[6];
         for (int j = 0; j < nk; ++j) {
             float sgn = ((best_mask >> j) & 1) ? 1.0f : -1.0f;
             in.meas[ks[j]].doca0 = sgn * doca_mag[ks[j]];
-            bys[j] = sgn * doca_mag[ks[j]] - h_perp[ks[j]];
-            bSy += bys[j]; bSzy += zs[j] * bys[j];
-        }
-        if (nk >= 5) {
-            float ba = bSy / (float)nk, bb = bSzy * invSzz;
-            for (int j = 0; j < nk; ++j) {
-                float r = fabsf(bys[j] - (ba + bb * zs[j]));
-                if (r > 0.40f) in.meas[ks[j]].unc0 = 1e6f; // mask extreme delta-ray/noise outliers cleanly
-                else if (r > 0.25f) in.meas[ks[j]].unc0 *= 9.0f;
-            }
         }
     }
     tb_in[tb_idx] = in;
@@ -719,7 +746,7 @@ __global__ void k_dc_swim_surfaces(
 
     const DCTrackOutput& to = tb_out[idx];
     FDTrackCand& fc = fd_trks[tb_map[idx]];
-    if (to.fit_failed || isnan(to.chi2) || to.ndf < 10 || (to.chi2 / (double)to.ndf) > 1000.0 || fabs(to.Q0) < 0.04 || fabs(to.Q0) > 12.0) return;
+    if (to.fit_failed || isnan(to.chi2) || to.ndf < 10 || (to.chi2 / (double)to.ndf) > 25000.0 || fabs(to.Q0) < 0.04 || fabs(to.Q0) > 12.0) return;
 
     int sec = fc.sec;
     int sec0 = sec - 1;
@@ -746,13 +773,14 @@ __global__ void k_dc_swim_surfaces(
         az = c * (ux * by - uy * bx);
     };
 
+    // Exact COATJAVA Swim.BeamLineSwimStopper (accuracy = 0.0005 m = 0.05 cm, stops on first step where r > min!)
     float best_r2 = 1e12f;
     LabState best_st = st_bwd;
-    float prev_r2 = (lx0 - cal.xb)*(lx0 - cal.xb) + (ly0 - cal.yb)*(ly0 - cal.yb);
+    bool crossed_min = false;
 
-    for (int step = 0; step < 900; ++step) {
+    for (int step = 0; step < 1200; ++step) {
         float r_cur = sqrtf((st_bwd.x - cal.xb)*(st_bwd.x - cal.xb) + (st_bwd.y - cal.yb)*(st_bwd.y - cal.yb));
-        float h = (r_cur < 25.0f) ? 0.25f : ((st_bwd.z < 100.0f) ? 1.2f : 2.0f);
+        float h = (r_cur < 3.0f) ? 0.055f : ((r_cur < 25.0f) ? 0.25f : ((st_bwd.z < 100.0f) ? 1.2f : 2.0f));
         float a1x, a1y, a1z, a2x, a2y, a2z, a3x, a3y, a3z, a4x, a4y, a4z;
         lab_accel(st_bwd.x, st_bwd.y, st_bwd.z, st_bwd.ux, st_bwd.uy, st_bwd.uz, q_over_p_bwd, a1x, a1y, a1z);
         float u2x = st_bwd.ux + 0.5f*h*a1x, u2y = st_bwd.uy + 0.5f*h*a1y, u2z = st_bwd.uz + 0.5f*h*a1z;
@@ -773,16 +801,20 @@ __global__ void k_dc_swim_surfaces(
         st_bwd.path += h;
 
         float r2 = (st_bwd.x - cal.xb)*(st_bwd.x - cal.xb) + (st_bwd.y - cal.yb)*(st_bwd.y - cal.yb);
-        if (r2 < best_r2) { best_r2 = r2; best_st = st_bwd; }
-        else if (r2 > prev_r2 && prev_r2 < 25.0f) break;
-        prev_r2 = r2;
+        if (st_bwd.z < 200.0f) {
+            if (r2 < best_r2) { best_r2 = r2; best_st = st_bwd; }
+            else { best_st = st_bwd; crossed_min = true; break; }
+        }
         if (st_bwd.z < -60.0f) break;
     }
 
     float ux_fwd = -best_st.ux, uy_fwd = -best_st.uy, uz_fwd = -best_st.uz;
-    float ut2 = ux_fwd*ux_fwd + uy_fwd*uy_fwd;
-    float ds = (ut2 > 1e-6f) ? -((best_st.x - cal.xb)*ux_fwd + (best_st.y - cal.yb)*uy_fwd) / ut2 : 0.0f;
-    ds = fmaxf(-2.0f, fminf(2.0f, ds));
+    float ds = 0.0f;
+    if (!crossed_min) {
+        float ut2 = ux_fwd*ux_fwd + uy_fwd*uy_fwd;
+        ds = (ut2 > 1e-6f) ? -((best_st.x - cal.xb)*ux_fwd + (best_st.y - cal.yb)*uy_fwd) / ut2 : 0.0f;
+        ds = fmaxf(-2.0f, fminf(2.0f, ds));
+    }
 
     fc.vx = best_st.x + ds * ux_fwd;
     fc.vy = best_st.y + ds * uy_fwd;

@@ -178,9 +178,12 @@ bool read_mchipo_to_batch(const std::string& path, HostRawBatch& out, int max_ev
                 hmce = 1;
                 mer.npart = b_mce.getShort(0, 0); mer.atarget = b_mce.getShort(1, 0);
                 mer.ztarget = b_mce.getShort(2, 0); mer.ptarget = b_mce.getFloat(3, 0);
-                mer.pbeam = b_mce.getFloat(4, 0); mer.btype = b_mce.getShort(5, 0);
-                mer.ebeam = b_mce.getFloat(6, 0); mer.targetid = b_mce.getShort(7, 0);
-                mer.processid = b_mce.getShort(8, 0); mer.weight = b_mce.getFloat(9, 0);
+                mer.pbeam = b_mce.getFloat(4, 0);
+                mer.btype     = (b_mce.getSchema().getEntryType(5) == 3) ? (int16_t)b_mce.getInt(5, 0) : b_mce.getShort(5, 0);
+                mer.ebeam = b_mce.getFloat(6, 0);
+                mer.targetid  = (b_mce.getSchema().getEntryType(7) == 3) ? (int16_t)b_mce.getInt(7, 0) : b_mce.getShort(7, 0);
+                mer.processid = (b_mce.getSchema().getEntryType(8) == 3) ? (int16_t)b_mce.getInt(8, 0) : b_mce.getShort(8, 0);
+                mer.weight = b_mce.getFloat(9, 0);
             }
         }
         out.mc_ev.push_back(mer); out.has_mc_ev.push_back(hmce);
