@@ -55,6 +55,7 @@ static void build_host_mc_header(const std::vector<LundEvent>& lunds, int nEv, H
     h.has_mc_ev.assign(nEv, 1);
     h.mc_ev.resize(nEv);
     h.mc_p_off.resize(nEv + 1, 0);
+    h.mc_l_off.resize(nEv + 1, 0);
     for (int e = 0; e < nEv; ++e) {
         h.evnum[e] = e + 1;
         auto& m = h.mc_ev[e];
@@ -63,6 +64,10 @@ static void build_host_mc_header(const std::vector<LundEvent>& lunds, int nEv, H
         m.targetid = (int16_t)lunds[e].targetid; m.processid = (int16_t)lunds[e].processid; m.weight = lunds[e].weight;
         int n_act_e = 0;
         for (const auto& pt : lunds[e].parts) {
+            h.mc_l_rows.push_back({
+                (int8_t)pt.index, (int8_t)pt.type, (int8_t)pt.parent, (int8_t)pt.daughter,
+                pt.pid, pt.lifetime, pt.px, pt.py, pt.pz, pt.energy, pt.mass, pt.vx, pt.vy, pt.vz
+            });
             if (pt.type != 1) continue;
             if (mc_cap > 0 && n_act_e >= mc_cap) break;
             ++n_act_e;
@@ -76,6 +81,7 @@ static void build_host_mc_header(const std::vector<LundEvent>& lunds, int nEv, H
             h.mc_p_vt.push_back(0.0f);
         }
         h.mc_p_off[e + 1] = (int32_t)h.mc_p_pid.size();
+        h.mc_l_off[e + 1] = (int32_t)h.mc_l_rows.size();
     }
     h.view.run = h.run.data(); h.view.event_num = h.evnum.data();
     h.view.torus_scale = h.torus.data(); h.view.solenoid_scale = h.solenoid.data();

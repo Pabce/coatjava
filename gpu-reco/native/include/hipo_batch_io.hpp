@@ -21,6 +21,15 @@ struct HostRawBatch {
     std::vector<McEventRow> mc_ev;
     std::vector<uint8_t>    has_mc_ev;
 
+    // Passthrough MC::Lund (40,3) for downstream onep-analysis truth evaluation
+    struct McLundRow {
+        int8_t index, type, parent, daughter;
+        int32_t pid;
+        float lifetime, px, py, pz, energy, mass, vx, vy, vz;
+    };
+    std::vector<int32_t>   mc_l_off;
+    std::vector<McLundRow> mc_l_rows;
+
     // Backing vectors for RawEventBatch CSR banks
     std::vector<int32_t> mc_p_off, mc_p_pid;
     std::vector<float>   mc_p_px, mc_p_py, mc_p_pz, mc_p_vx, mc_p_vy, mc_p_vz, mc_p_vt;

@@ -232,6 +232,8 @@ bool write_reconhipo_from_batch(const std::string& out_path, const HostRawBatch&
     s_mce.parse("npart/S,atarget/S,ztarget/S,ptarget/F,pbeam/F,btype/S,ebeam/F,targetid/S,processid/S,weight/F");
     hipo::schema s_mcp("MC::Particle", 40, 2);
     s_mcp.parse("pid/I,px/F,py/F,pz/F,vx/F,vy/F,vz/F,vt/F");
+    hipo::schema s_mcl("MC::Lund", 40, 3);
+    s_mcl.parse("index/B,lifetime/F,type/B,pid/I,parent/B,daughter/B,px/F,py/F,pz/F,energy/F,mass/F,vx/F,vy/F,vz/F");
     hipo::schema s_mcm("MC::RecMatch", 40, 7);
     s_mcm.parse("pindex/S,mcindex/S,player1/L,player2/L,mclayer1/L,mclayer2/L,quality/F");
     hipo::schema s_ev("REC::Event", 300, 30);
@@ -249,7 +251,7 @@ bool write_reconhipo_from_batch(const std::string& out_path, const HostRawBatch&
     hipo::schema s_traj("REC::Traj", 300, 40);
     s_traj.parse("pindex/S,index/S,detector/B,layer/B,x/F,y/F,z/F,cx/F,cy/F,cz/F,path/F,edge/F");
 
-    dict.addSchema(s_cfg); dict.addSchema(s_mce); dict.addSchema(s_mcp); dict.addSchema(s_mcm);
+    dict.addSchema(s_cfg); dict.addSchema(s_mce); dict.addSchema(s_mcp); dict.addSchema(s_mcl); dict.addSchema(s_mcm);
     dict.addSchema(s_ev);  dict.addSchema(s_part); dict.addSchema(s_cal); dict.addSchema(s_cher);
     dict.addSchema(s_sci); dict.addSchema(s_trk);  dict.addSchema(s_traj);
 
@@ -290,6 +292,30 @@ bool write_reconhipo_from_batch(const std::string& out_path, const HostRawBatch&
                 b_mcp.putFloat(7, r, raw.mc_p_vt[idx]);
             }
             ev.addStructure(b_mcp);
+        }
+        if ((int)raw.mc_l_off.size() > e + 1) {
+            int ml0 = raw.mc_l_off[e], ml1 = raw.mc_l_off[e + 1];
+            if (ml1 > ml0) {
+                hipo::bank b_mcl(s_mcl, ml1 - ml0);
+                for (int r = 0; r < ml1 - ml0; ++r) {
+                    const auto& lr = raw.mc_l_rows[ml0 + r];
+                    b_mcl.putByte(0, r, lr.index);
+                    b_mcl.putFloat(1, r, lr.lifetime);
+                    b_mcl.putByte(2, r, lr.type);
+                    b_mcl.putInt(3, r, lr.pid);
+                    b_mcl.putByte(4, r, lr.parent);
+                    b_mcl.putByte(5, r, lr.daughter);
+                    b_mcl.putFloat(6, r, lr.px);
+                    b_mcl.putFloat(7, r, lr.py);
+                    b_mcl.putFloat(8, r, lr.pz);
+                    b_mcl.putFloat(9, r, lr.energy);
+                    b_mcl.putFloat(10, r, lr.mass);
+                    b_mcl.putFloat(11, r, lr.vx);
+                    b_mcl.putFloat(12, r, lr.vy);
+                    b_mcl.putFloat(13, r, lr.vz);
+                }
+                ev.addStructure(b_mcl);
+            }
         }
         {
             hipo::bank b_ev(s_ev, 1);
