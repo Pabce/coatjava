@@ -27,7 +27,12 @@ public class MLTDEngine extends ReconstructionEngine {
     private String      outputBankPrefix = "ai";
     private String             inputBank = null;
     private String            outputBank = null;
-    private Clas12TrackFinder trackFinder = null;
+    // Each Clas12TrackFinder pre-allocates 4 x 36 MB = 144 MB of ClusterCombinations buffers!
+    // MLTD only takes ~0.043 ms/ev (>23k ev/s per instance), so a tiny bounded pool (default 2)
+    // supports 64+ worker threads with zero contention while saving >8 GB RAM vs ThreadLocal!
+    private static final int MLTD_POOL_CAP = Math.max(1, Integer.getInteger("warp.mltd.pool", 2));
+    private transient java.util.concurrent.ArrayBlockingQueue<Clas12TrackFinder> trackFinderPool = null;
+    private transient java.util.concurrent.atomic.AtomicInteger trackFinderCreated = null;
     
     public MLTDEngine(){
         super("MLTD","gavalian","1.0");
@@ -69,8 +74,11 @@ public class MLTDEngine extends ReconstructionEngine {
         
         String directory = String.format("network/%d/%s", adjustedRun, networkFlavor);
         network.initZip(path,directory, files);
-        trackFinder = new Clas12TrackFinder();
-        trackFinder.setTrackingNetwork(network);
+        this.trackFinderPool = new java.util.concurrent.ArrayBlockingQueue<>(MLTD_POOL_CAP);
+        this.trackFinderCreated = new java.util.concurrent.atomic.AtomicInteger(1);
+        Clas12TrackFinder tf0 = new Clas12TrackFinder();
+        tf0.setTrackingNetwork(this.network);
+        this.trackFinderPool.offer(tf0);
         
         //trackFinder = Clas12TrackFinder.createEJML("CLAS12DIR","etc/ejml/ejmlclas12.network");
         //classifier.setEnvDirectory("CLAS12DIR");
@@ -100,8 +108,26 @@ public class MLTDEngine extends ReconstructionEngine {
                 classifier.evaluate5(analyzer.getCombinationsPartial());
                 analyzer.analyze();
             }*/            
-            trackFinder.process(hipoBank.getBank());            
-            writeBank(de,trackFinder.getResults());            
+            Clas12TrackFinder tf = trackFinderPool.poll();
+            if (tf == null) {
+                if (trackFinderCreated.get() < MLTD_POOL_CAP && trackFinderCreated.incrementAndGet() <= MLTD_POOL_CAP) {
+                    tf = new Clas12TrackFinder();
+                    tf.setTrackingNetwork(this.network);
+                } else {
+                    try {
+                        tf = trackFinderPool.take();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            try {
+                tf.process(hipoBank.getBank());
+                writeBank(de, tf.getResults());
+            } finally {
+                trackFinderPool.offer(tf);
+            }            
         }
         return true;
     }

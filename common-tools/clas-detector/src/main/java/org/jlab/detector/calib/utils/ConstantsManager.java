@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -22,9 +23,9 @@ public class ConstantsManager {
     private static Logger LOGGER = Logger.getLogger(ConstantsManager.class.getName());
 
     private DatabaseConstantsDescriptor defaultDescriptor = new DatabaseConstantsDescriptor();
-    private volatile Map<Integer, DatabaseConstantsDescriptor> runConstants = new LinkedHashMap<Integer, DatabaseConstantsDescriptor>();
-    private volatile Map<Integer, Integer> runConstantRequestHistory = new LinkedHashMap<Integer, Integer>();
-    private static volatile Map<Integer, RCDBConstants> rcdbConstants = new LinkedHashMap<Integer, RCDBConstants>();
+    private volatile Map<Integer, DatabaseConstantsDescriptor> runConstants = new ConcurrentHashMap<Integer, DatabaseConstantsDescriptor>();
+    private volatile Map<Integer, Integer> runConstantRequestHistory = new ConcurrentHashMap<Integer, Integer>();
+    private static volatile Map<Integer, RCDBConstants> rcdbConstants = new ConcurrentHashMap<Integer, RCDBConstants>();
 
     private String databaseVariation = "default";
     private String timeStamp = "";

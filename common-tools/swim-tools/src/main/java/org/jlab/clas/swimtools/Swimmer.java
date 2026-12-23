@@ -1,7 +1,7 @@
 package org.jlab.clas.swimtools;
 import cnuphys.magfield.MagneticFields;
 
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -15,7 +15,7 @@ public class Swimmer {
 
     public static Logger LOGGER = Logger.getLogger(Swimmer.class.getName());
     
-    private static HashMap<Thread, ProbeCollection> swimmers = new HashMap<>();
+    private static final ConcurrentHashMap<Thread, ProbeCollection> swimmers = new ConcurrentHashMap<>();
     
     public static ProbeCollection getProbeCollection(Thread thr){
         return swimmers.get(thr);
@@ -23,17 +23,17 @@ public class Swimmer {
     public static void put(Thread thr, ProbeCollection PC) {
         swimmers.put(thr, PC);
     }
-    private static float szShift = 0;
+    private static volatile float szShift = 0;
     public static synchronized void set_zShift(float shift){ //solenoid z shift
         szShift = shift;
     }
-    public static synchronized float get_zShift(){//solenoid z shift
+    public static float get_zShift(){//solenoid z shift
         return szShift ;
     }
     
-    private static float torXShift = 0;
-    private static float torYShift = 0;
-    private static float torZShift = 0;
+    private static volatile float torXShift = 0;
+    private static volatile float torYShift = 0;
+    private static volatile float torZShift = 0;
 
     public static float getTorXShift() {
         return torXShift;

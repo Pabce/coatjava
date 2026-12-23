@@ -22,12 +22,12 @@ import org.jlab.detector.geom.RICH.RICHGeoFactory;
 public class RICHEBEngine extends ReconstructionEngine {
 
     private int Run = -1;
-    private int Ncalls = 0;
+    private final java.util.concurrent.atomic.AtomicInteger Ncalls = new java.util.concurrent.atomic.AtomicInteger(0);
 
     private long EBRICH_start_time;
     
     private RICHGeoFactory       richgeo;
-    private RICHTime             richtime = new RICHTime();
+    private final ThreadLocal<RICHTime> richtimeTL = ThreadLocal.withInitial(() -> { RICHTime rt = new RICHTime(); rt.init_ProcessTime(); return rt; });
     private boolean engineDebug = false;
 
 
@@ -87,7 +87,7 @@ public class RICHEBEngine extends ReconstructionEngine {
         int run = 11;
 
         richgeo   = new RICHGeoFactory(1, this.getConstantsManager(), run, engineDebug);
-        richtime.init_ProcessTime();
+        richtimeTL.get().init_ProcessTime();
 
         return true;
 
@@ -113,11 +113,13 @@ public class RICHEBEngine extends ReconstructionEngine {
         RICHEventBuilder       reb       = new RICHEventBuilder(event, richevent, richgeo, richio);
         RICHRayTrace           richtrace = new RICHRayTrace(richgeo, richpar); 
         
+        RICHTime richtime = richtimeTL.get();
+        int callIdx = Ncalls.getAndIncrement();
         richtime.save_ProcessTime(0, richevent);
 
         if(debugMode>=1){
             System.out.println("---------------------------------");
-            System.out.println("RICH Engine call: "+Ncalls+" New Event Process "+richevent.get_EventID());
+            System.out.println("RICH Engine call: "+callIdx+" New Event Process "+richevent.get_EventID());
             System.out.println("---------------------------------");
         }
 
@@ -125,13 +127,13 @@ public class RICHEBEngine extends ReconstructionEngine {
         if(debugMode>=1)System.out.println("----- Load CCDB data \n");
         int run = richevent.get_RunID(); 
         if(run>0){
-            richpar.load_CCDB(this.getConstantsManager(), run, Ncalls, engineDebug);
-            richcal.load_CCDB(this.getConstantsManager(), run, Ncalls, richgeo, richpar);
+            richpar.load_CCDB(this.getConstantsManager(), run, callIdx, engineDebug);
+            richcal.load_CCDB(this.getConstantsManager(), run, callIdx, richgeo, richpar);
         }else{
-            richpar.load_CCDB(this.getConstantsManager(),  11, Ncalls, engineDebug);
-            richcal.load_CCDB(this.getConstantsManager(),  11, Ncalls, richgeo, richpar);
+            richpar.load_CCDB(this.getConstantsManager(),  11, callIdx, engineDebug);
+            richcal.load_CCDB(this.getConstantsManager(),  11, callIdx, richgeo, richpar);
         }
-        Ncalls++;
+        // atomic increment done above
 
         richtime.save_ProcessTime(1, richevent);
 

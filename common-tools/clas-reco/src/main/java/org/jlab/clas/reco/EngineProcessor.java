@@ -31,6 +31,24 @@ public class EngineProcessor {
     private static final Logger LOGGER = Logger.getLogger(EngineProcessor.class.getPackage().getName());
     private boolean updateDictionary = true;
     private int compressionType = Integer.getInteger("warp.hipo.compression", 1);
+    private int numThreads = Math.max(1, Integer.getInteger("warp.threads", 1));
+
+    public void setNumThreads(int threads) {
+        this.numThreads = Math.max(1, threads);
+    }
+
+    public int getNumThreads() {
+        return this.numThreads;
+    }
+
+    private static final class SeqEvent {
+        final long seq;
+        final DataEvent event;
+        SeqEvent(long seq, DataEvent event) {
+            this.seq = seq;
+            this.event = event;
+        }
+    }
     private SchemaFactory banksToKeep = null;
     private final List<String> schemaExempt = Arrays.asList("RUN::config","DC::tdc");
 
@@ -285,28 +303,216 @@ public class EngineProcessor {
             if(nskip>0 && nevents>0) nevents += nskip;
             
             ProgressPrintout  progress = new ProgressPrintout();
-            while(reader.hasEvent()==true){
-                DataEvent event = reader.getNextEvent();
-                if(nskip<=0 || eventCounter>nskip) {
-                    processEvent(event);
+            if (this.numThreads <= 1) {
+                long t0 = System.nanoTime();
+                long tAfterEv0 = t0;
+                long processed = 0;
+                while(reader.hasEvent()==true){
+                    DataEvent event = reader.getNextEvent();
+                    if(nskip<=0 || eventCounter>nskip) {
+                        processEvent(event);
 
-                    // this works:
-                    removeBanks(event);
+                        // this works:
+                        removeBanks(event);
 
-                    writer.writeEvent(event);
+                        writer.writeEvent(event);
+                        processed++;
+                        if (processed == 1) tAfterEv0 = System.nanoTime();
+                    }
+                    eventCounter++;
+                    if(nevents>0){
+                        if(eventCounter>nevents) break;
+                    }
+                    progress.updateStatus();
                 }
-                eventCounter++;
-                if(nevents>0){
-                    if(eventCounter>nevents) break;
-                }
-                progress.updateStatus();
+                progress.showStatus();
+                writer.close();
+                long tEnd = System.nanoTime();
+                double ev0Ms = (tAfterEv0 - t0) / 1.0e6;
+                double steadyMs = (tEnd - tAfterEv0) / 1.0e6;
+                double wallMs = (tEnd - t0) / 1.0e6;
+                long steadyN = Math.max(0L, processed - 1L);
+                System.out.println(String.format(
+                    "[warp-proc] threads=1 events=%d ev0_init_ms=%.2f steady_n=%d steady_wall_ms=%.2f steady_ev_per_s=%.2f steady_ms_per_ev=%.3f proc_wall_ms=%.2f agg_ev_per_s=%.2f ms_per_ev_eff=%.3f",
+                    processed, ev0Ms, steadyN, steadyMs,
+                    (steadyN > 0 && steadyMs > 0) ? (steadyN * 1000.0 / steadyMs) : 0.0,
+                    (steadyN > 0) ? (steadyMs / steadyN) : 0.0,
+                    wallMs, (processed > 0 && wallMs > 0) ? (processed * 1000.0 / wallMs) : 0.0,
+                    (processed > 0) ? (wallMs / processed) : 0.0));
+            } else {
+                processFileParallel(reader, writer, nskip, nevents, progress);
             }
-            progress.showStatus();
-            writer.close();
         } else {
             LOGGER.info("\n\n>>>> error in file extension (use .hipo,.h4 or .h5)\n>>>> how is this not simple ?\n");
         }
         
+    }
+
+    private void processFileParallel(HipoDataSource reader, HipoDataSync writer,
+                                     int nskip, int nevents, ProgressPrintout progress) {
+        final int nWorkers = this.numThreads;
+        // Deep reorder window eliminates head-of-line blocking behind heavy tail events (~40 KB/event -> ~80 MB at 2048)
+        final int maxInFlight = Math.max(512, nWorkers * 48);
+        final int qCap = Math.max(128, nWorkers * 8);
+        final java.util.concurrent.Semaphore inFlight = new java.util.concurrent.Semaphore(maxInFlight);
+        final java.util.concurrent.ArrayBlockingQueue<SeqEvent> inQueue =
+                new java.util.concurrent.ArrayBlockingQueue<>(qCap);
+        final java.util.concurrent.ConcurrentHashMap<Long, DataEvent> completed =
+                new java.util.concurrent.ConcurrentHashMap<>(maxInFlight * 2);
+        final java.util.concurrent.locks.ReentrantLock writeLock = new java.util.concurrent.locks.ReentrantLock();
+        final java.util.concurrent.locks.Condition writeCond = writeLock.newCondition();
+        final java.util.concurrent.atomic.AtomicLong nextToWrite = new java.util.concurrent.atomic.AtomicLong(1L);
+        final java.util.concurrent.atomic.AtomicBoolean readingDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicLong totalQueued = new java.util.concurrent.atomic.AtomicLong(0L);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> fatalErr = new java.util.concurrent.atomic.AtomicReference<>(null);
+        final SeqEvent POISON = new SeqEvent(-1L, null);
+
+        long t0 = System.nanoTime();
+        int eventCounter = 0;
+        long processedCount = 0;
+
+        // 1. Synchronously process the first unskipped event on the main thread so COAT::config,
+        //    CCDB run caches, FastTable promotions, and native magnetic-field snapshots initialize cleanly.
+        while (reader.hasEvent()) {
+            DataEvent event = reader.getNextEvent();
+            boolean take = (nskip <= 0 || eventCounter > nskip);
+            eventCounter++;
+            if (take) {
+                processEvent(event);
+                removeBanks(event);
+                writer.writeEvent(event);
+                processedCount = 1;
+                progress.updateStatus();
+                break;
+            }
+            if (nevents > 0 && eventCounter > nevents) {
+                progress.showStatus();
+                writer.close();
+                return;
+            }
+        }
+        long tAfterEv0 = System.nanoTime();
+        if (processedCount == 0 || (nevents > 0 && eventCounter > nevents)) {
+            progress.showStatus();
+            writer.close();
+            return;
+        }
+
+        // 2. Start dedicated in-order writer thread
+        Thread writerThread = new Thread(() -> {
+            try {
+                while (true) {
+                    long target = nextToWrite.get();
+                    DataEvent ev = completed.remove(target);
+                    if (ev != null) {
+                        writer.writeEvent(ev);
+                        nextToWrite.incrementAndGet();
+                        inFlight.release();
+                        progress.updateStatus();
+                        continue;
+                    }
+                    if (readingDone.get() && target > totalQueued.get()) {
+                        break;
+                    }
+                    if (fatalErr.get() != null) {
+                        break;
+                    }
+                    writeLock.lock();
+                    try {
+                        if (!completed.containsKey(nextToWrite.get())
+                                && !(readingDone.get() && nextToWrite.get() > totalQueued.get())
+                                && fatalErr.get() == null) {
+                            writeCond.await(2, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        }
+                    } finally {
+                        writeLock.unlock();
+                    }
+                }
+            } catch (Throwable t) {
+                fatalErr.compareAndSet(null, t);
+            }
+        }, "warp-hipo-writer");
+        writerThread.start();
+
+        // 3. Start worker threads
+        Thread[] workers = new Thread[nWorkers];
+        for (int w = 0; w < nWorkers; w++) {
+            final int wid = w;
+            workers[w] = new Thread(() -> {
+                try {
+                    while (true) {
+                        SeqEvent item = inQueue.take();
+                        if (item == POISON) break;
+                        processEvent(item.event);
+                        removeBanks(item.event);
+                        completed.put(item.seq, item.event);
+                        if (item.seq <= nextToWrite.get() + 1L) {
+                            writeLock.lock();
+                            try {
+                                writeCond.signal();
+                            } finally {
+                                writeLock.unlock();
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    fatalErr.compareAndSet(null, t);
+                    writeLock.lock();
+                    try { writeCond.signalAll(); } finally { writeLock.unlock(); }
+                }
+            }, "warp-reco-worker-" + wid);
+            workers[w].start();
+        }
+
+        // 4. Main thread reads remaining events and feeds bounded queue
+        long seq = 0;
+        try {
+            while (reader.hasEvent() && fatalErr.get() == null) {
+                if (nevents > 0 && eventCounter > nevents) break;
+                DataEvent event = reader.getNextEvent();
+                boolean take = (nskip <= 0 || eventCounter > nskip);
+                eventCounter++;
+                if (take) {
+                    seq++;
+                    inFlight.acquire();
+                    inQueue.put(new SeqEvent(seq, event));
+                }
+                if (nevents > 0 && eventCounter > nevents) break;
+            }
+            for (int w = 0; w < nWorkers; w++) {
+                inQueue.put(POISON);
+            }
+            for (Thread worker : workers) {
+                worker.join();
+            }
+            totalQueued.set(seq);
+            readingDone.set(true);
+            writeLock.lock();
+            try { writeCond.signalAll(); } finally { writeLock.unlock(); }
+            writerThread.join();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            fatalErr.compareAndSet(null, ie);
+        }
+
+        progress.showStatus();
+        writer.close();
+        if (fatalErr.get() != null) {
+            throw new RuntimeException("Parallel EngineProcessor failed", fatalErr.get());
+        }
+        long totalEvents = processedCount + seq;
+        long tEnd = System.nanoTime();
+        double ev0Ms = (tAfterEv0 - t0) / 1.0e6;
+        double steadyMs = (tEnd - tAfterEv0) / 1.0e6;
+        double wallMs = (tEnd - t0) / 1.0e6;
+        System.out.println(String.format(
+                "[warp-proc] threads=%d events=%d ev0_init_ms=%.2f steady_n=%d steady_wall_ms=%.2f steady_ev_per_s=%.2f steady_ms_per_ev=%.3f proc_wall_ms=%.2f agg_ev_per_s=%.2f ms_per_ev_eff=%.3f",
+                nWorkers, totalEvents, ev0Ms, seq, steadyMs,
+                (seq > 0 && steadyMs > 0) ? (seq * 1000.0 / steadyMs) : 0.0,
+                (seq > 0) ? (steadyMs / seq) : 0.0,
+                wallMs,
+                (totalEvents > 0 && wallMs > 0) ? (totalEvents * 1000.0 / wallMs) : 0.0,
+                (totalEvents > 0) ? (wallMs / totalEvents) : 0.0));
     }
 
     /**
@@ -332,6 +538,7 @@ public class EngineProcessor {
         parser.addOption("-d","1","Debug level [0 - OFF, 1 - ON/default]");
         parser.addOption("-S",null,"schema directory");
         parser.addOption("-z", String.valueOf(Integer.getInteger("warp.hipo.compression", 1)), "HIPO compression type [0=none, 1=LZ4-fast, 2=LZ4-HC]");
+        parser.addOption("-t", String.valueOf(Integer.getInteger("warp.threads", 1)), "number of in-process worker threads [1 = sequential]");
         parser.setDescription("previously known as notsouseful-util");
 
         parser.parse(args);
@@ -354,6 +561,7 @@ public class EngineProcessor {
         String update = parser.getOption("-u").stringValue();
         if(update.contains("false")==true) proc.updateDictionary = false;
         proc.compressionType = parser.getOption("-z").intValue();
+        proc.setNumThreads(parser.getOption("-t").intValue());
 
         if(!yamlFileName.equals("0")) {
             ClaraYaml yaml = new ClaraYaml(yamlFileName);

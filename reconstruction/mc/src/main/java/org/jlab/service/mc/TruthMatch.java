@@ -29,7 +29,7 @@ public class TruthMatch extends ReconstructionEngine {
      * we don't need to use all secondary hits, but instead we will use hits
      * that are created directly from the MC particle
      */
-    private boolean hasNeutral;
+    private volatile boolean hasNeutral;
 
     public TruthMatch() {
         super("TruthMatch", "Rafo", "0.0");
