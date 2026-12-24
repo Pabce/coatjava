@@ -209,3 +209,39 @@ First-principles COATJAVA 10.0.7 physics upgrades landed across `native/src/cuda
      - **HONEST E2E (LUND `9.6ms` + H2D `0.6ms` + GPU `608.0ms` + D2H `11.1ms` + HIPO4 `67.4ms`)**: **`696.7 ms / 10k` (`14,353 ev/s` = `7,176x` vs 1c genie, `5,387x` vs 1c anchor, `20,927x` vs 1c prod)**.
      - **Sustained 100k 1x L40S cold-process stream**: `13.56 s` (`7,375 ev/s`), `nvidia-smi` peak `100%` util (`68.9%` active mean), `6,185 MiB` VRAM, `111.6 W` mean (`125.5 W` peak).
      - **Full `10,000,000`-event combined `v3.7z` production (`5M gpu_b2_5m` + `5M gpu_warp_5m`, 1,000 shards) on 3x L40S**: **`459 s` (`7m 39s` = `21,786 ev/s` wall-clock including all I/O and 1,000 cold process launches)**.
+
+---
+
+## Final `N = 5,000,000` Physics Closure (`v4.0 -> v4.3`) & Multi-Architecture Telemetry
+
+### First-Principles Engineering Changelog (`v3.7z -> v4.3`)
+1. **`v4.0` (`4bfaae1f4`) — Official `195 / 195` STRICT `PASS_EPSILON` on `gpu_b2_5m` (`N = 5,000,000` Stock `gemc/5.14`, `#176`)**:
+   - Exact COATJAVA `EBAnalyzer` / `EBMatching` neutral handling (`CTOF` + `CND`), full `5M` `e4nu_1p0pi_select` closure (**`0` strict, `0` marginal, `0` stat-sig across all `195` clauses**).
+2. **`v4.1` (`46022598d`) — Exact COATJAVA `CND`/`CTOF`/`EB` Neutrals & Block-Diagonal 5D Pass-3 RK4 CVT**:
+   - Exact `CndHitFinder` L/R half-hit coupling & `CNDClusterFinder` (`E >= 0.5 MeV`), exact `EBMatching` Line3D neutral-to-CTOF merging, and block-diagonal 5D `(phi0, kappa, d0) x (z0, tanL)` 3D-solenoid RK4 CVT refiner.
+3. **`v4.2` (`da813fa82`) — Exact CCDB DC `2*wpdist`, COATJAVA Max-E `CTOF`, & Persistent `--shards` Zero-Copy Warp**:
+   - Fixed hardcoded DC cell widths (`cuda_dc_pipeline.cu`) to exact CCDB `/geometry/dc/superlayer/wpdist * 2 = {0.772320, 0.808440, 1.243812, 1.317194, 1.870280, 1.955964}` cm, eliminating `-200..-366 um` T2D doca bias in SL2/SL5/SL6 and matching Stock COATJAVA `e_FD:dth` core IQR to `+0.03%`.
+   - Replaced energy-weighted `CTOF` 2-paddle `(x,y,z,t)` averaging with COATJAVA's exact max-energy paddle (`ClusterFinder`) + target shift `cc.mz + cal.tz` (`-3.0 cm`) + physical low-`p` `BMT-C` MCS/straggling.
+   - Added persistent-GPU `--shards` mode to `cuda-clas12-warp` (verified bit-consistent zero-copy VRAM handoff vs disk HIPO4 `cuda-clas12-sim -> cuda-clas12-reco`).
+4. **`v4.3` (`ef598c63c`) — Exact Per-Layer `CND`, `ECAL` Line3D Neutral Merge, `CTOF` Inner-Face Reach, & Pass-3 CVT `p >= 0.58`**:
+   - Replaced coarse `15 deg x 20 cm` charged-track CND neutral veto with COATJAVA's exact per-layer (`l=1,2,3`, max 1 hit/layer) 3D distance `< 10.0 cm` + prompt timing (`|dt| < 8 ns`) match, preventing charged CD tracks from vetoing delayed `n_CD` evaporation neutrons.
+   - Replaced `9.9 deg` (`121 cm`) ECAL neutral layer-merging cone with exact perpendicular Line3D distance `< 40.0 cm`, stopping nearby PCAL photons from swallowing `ECIN`/`ECOUT` neutrons.
+   - Fixed `CTOF` cylinder reach to physical inner face `R_in = 25.11 cm` (recovering low-`pT` curling `pip_CD` previously dropped to `pid=0`), and extended Pass-3 RK4 `(pT, phi0)` down to `p_pre >= 0.58 GeV` (`w_d0 = 1/0.046^2`, `ws2 = 1/0.370^2`).
+   - Verified **`170 / 170` STRICT `PASS_EPSILON` (`0` violations)** at `N = 1,000,000` PAIRED on Stock `gemc/5.14` (`b2_v43e_stk_1m`).
+
+### Official `N = 5,000,000` Final Scorecards (`C_5M` `195`-Clause + Real `e4nu_1p0pi_select`)
+| Production Dataset | Engine & Commits | Official `5M` Verdict | Key Highlights |
+|---|---|---|---|
+| **`gpu_b2_5m`** (`500/500`, `5M` PAIRED on Stock `gemc/5.14`) | `cuda-clas12-reco v4.0` (`4bfaae1f4`) | **`195 / 195` STRICT `PASS_EPSILON` (`0` strict, `0` marginal, `0` stat-sig)** (`#176`) | `10/10` species, `24/24` sectors, `6/6` 2D maps, `102/102` tracking, `11/11` Det/PID/Fid, `25/25` `e4nu_1p0pi_select` (`1e1p0pi +0.11%`). |
+| **`gpu_warp_5m`** (`500/500`, `5M` Zero-Copy VRAM, `mc_cap=0`) | `DetSim v2.1` (`a9d8fb2`) × `Reco v4.3` (`ef598c63c`) | **`183 / 195` STRICT PASS** (`44 -> 12` tight-margin clauses, `0` marginals) (`#198`) | **`10/10` species** (`n_ALL -0.45%`, `n_FD +0.50%`, `n_CD -1.75%`, `pip_CD -1.50%`), **`24/24` sectors**, **`54/54` `e_FD` tracking**, **`11/11` Det/PID/Fid** (`FTOF 0.00028`, `CTOF 0.00130`), **`11/11` S3 cuts** (`max 0.912 pp`), **`1e1p0pi +0.90%`** (`149,851 vs 148,518`), **`1e1p0pi_with_n -0.42%`**, **`dvz_ep = 1.065`**, **`pmiss = 0.614`**, **`W = 1.001`**, **`xB = 1.020`**, **`e_p = 1.064`**. |
+
+### Honest Single-GPU `200 ms` `nvidia-smi` Telemetry Across All 3 CC-IN2P3 GPU Architectures (`100k` ev, `--ntasks=1`)
+| GPU Architecture (1×) | Workload | GPU-Only (ev/s) | Wall E2E (ev/s) | Peak VRAM | Util (Mean / Act / Peak) | Power (Mean / Peak) | CSV Receipt (`/sps/lbno/pbarham/warp_speed_20261222/val_5m/...`) |
+|---|---|---:|---:|---:|---:|---:|---|
+| **NVIDIA L40S (48 GB, SM 8.9)** | `cuda-clas12-reco v4.2` | **`17,671`** (`1,169x` 1c) | `9,030` (10× cold) | `5,877 MiB` | `61.7% / 73.4% / 100%` | `105.7 W / 112.1 W` | `telemetry_l40s/l40s_reco_v42f_nvsmi.csv` |
+| **NVIDIA L40S (48 GB, SM 8.9)** | `cuda-clas12-warp` (`v2.0×v4.2`, `--shards`) | **`10,381`** (`5,191x` 1c) | **`9,199`** (`4,600x` 1c; `5M` in `9.0 min`) | `8,253 MiB` | `86.0% / 87.5% / 100%` | `137.4 W / 151.5 W` | `telemetry_l40s/l40s_warp_v20_v42f_nvsmi.csv` |
+| **NVIDIA H100 NVL (96 GB, SM 9.0)** | `cuda-clas12-reco v4.2` | `11,743` (`777x` 1c) | `5,453` (10× cold) | `6,651 MiB` | `49.8% / 79.7% / 100%` | `99.2 W / 107.0 W` | `telemetry_h100/h100_reco_v42f_nvsmi.csv` |
+| **NVIDIA H100 NVL (96 GB, SM 9.0)** | `cuda-clas12-warp` (`v2.0×v4.2`, `--shards`) | `4,889` (`2,445x` 1c) | `4,399` (`2,200x` 1c) | `9,025 MiB` | `71.5% / 93.1% / 100%` | `109.5 W / 123.2 W` | `telemetry_h100/h100_warp_v20_v42f_nvsmi.csv` |
+| **NVIDIA V100-PCIE (32 GB, SM 7.0)** | `cuda-clas12-warp` (`v2.1×v4.3`, `--shards`) | `2,767` (`1,384x` 1c) | `2,544` (`1,272x` 1c; `2,452` incl. init) | `7,418 MiB` | `88.9% / 93.0% / 100%` | `63.5 W / 81.8 W` | `telemetry_v100/v100_warp_v21_v43_nvsmi.csv` |
+
+*(L40S beats H100 NVL by `2.1x` on FP32 RK4 + branching transport/Kalman kernels due to Ada Lovelace's higher 2.52 GHz FP32 SM clock / 91.6 TFLOPS vs H100 NVL PCIe's 60 TFLOPS FP32.)*
