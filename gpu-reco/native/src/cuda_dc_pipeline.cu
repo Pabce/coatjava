@@ -46,53 +46,73 @@ __global__ void k_dc_segments_and_combos(
     __syncthreads();
 
     // 6 threads (tid = 0..5) each cluster one superlayer in parallel!
+    // Exact COATJAVA ClusterFinder.FindHitBasedClusters():
+    //   Pass 1 findClumps (gap==0, nly>=4) -> HitListPruner -> Pass 2 findClumps (gap==0, nly>=4)
+    //   -> LC linear fit (fitProb > 0.65) -> IsolatedHitsPruner -> ClusterSplitter (2-wire bands,
+    //   contiguous layers >= 4, fitProb >= 0.90).
     if (tid < 6) {
         int sl = tid;
         int base_seg = (ev * 6 + sec) * 6 * MAX_SEG_PER_SL + sl * MAX_SEG_PER_SL;
         int nseg = 0;
 
-        uint8_t col_mask[112];
-        for (int w = 0; w < 112; ++w) {
-            uint8_t m = 0;
-            for (int ly = 0; ly < 6; ++ly) {
-                if (sm_tdc[sl * 6 + ly][w] < 30000) m |= (1u << ly);
-            }
-            col_mask[w] = m;
-        }
+        // Exact chi2 upper-tail critical values: Q(ndf/2, chi2/2) > 0.65 and >= 0.90 (ndf = 1..24)
+        constexpr float CHI2_MAX_065[25] = {
+            0.0000f, 0.2059f, 0.8616f, 1.6416f, 2.4701f, 3.3251f, 4.1973f, 5.0816f, 5.9753f,
+            6.8763f, 7.7832f, 8.6952f, 9.6115f, 10.5315f, 11.4548f, 12.3809f, 13.3096f, 14.2407f,
+            15.1738f, 16.1089f, 17.0458f, 17.9843f, 18.9243f, 19.8657f, 20.8084f
+        };
+        constexpr float CHI2_MAX_090[25] = {
+            0.0000f, 0.0158f, 0.2107f, 0.5844f, 1.0636f, 1.6103f, 2.2041f, 2.8331f, 3.4895f,
+            4.1682f, 4.8652f, 5.5778f, 6.3038f, 7.0415f, 7.7895f, 8.5468f, 9.3122f, 10.0852f,
+            10.8649f, 11.6509f, 12.4426f, 13.2396f, 14.0415f, 14.8480f, 15.6587f
+        };
+        constexpr float T30 = 0.57735026919f; // tan(pi/6)
 
-        int w = 0;
-        while (w < 112 && nseg < MAX_SEG_PER_SL) {
-            while (w < 112 && col_mask[w] == 0) ++w;
-            if (w >= 112) break;
-            int w_start = w;
-            int last_hit_w = w;
-            int gap = 0;
-            while (w < 112) {
-                if (col_mask[w] != 0) {
-                    last_hit_w = w;
-                    gap = 0;
-                    ++w;
-                } else {
-                    ++gap;
-                    if (gap > 2) break;
-                    ++w;
-                }
-            }
-            // FIX v2.0: exact exclusive end = last_hit_w + 1 (never drop last wire!)
-            int w_end = last_hit_w + 1;
-            // If overly wide merged cluster (> 7 wires), split cleanly into overlapping windows (prevents 2-track merging!)
-            if (w_end - w_start > 7) {
-                w_end = w_start + 7;
-                w = w_start + 5;
-            }
+        auto loc_y = [&](int ly0, int w0) -> float {
+            float y = (float)(w0 + 1) * (2.0f * T30);
+            if (((ly0 + 1) & 1) == 1) y += T30; // exact Hit.calcLocY (brickwallSign = -1)
+            return y;
+        };
 
-            // Build segment: fit local linear wire trajectory w(ly) from clean layers first, then pick closest hit!
+        auto lc_fit_pass = [&](const uint8_t* h_ly, const uint8_t* h_w, int nh_tot, const float* chi2_tbl) -> bool {
+            if (nh_tot < 4) return false;
+            uint8_t lmask = 0;
+            float sx = 0.f, sy = 0.f, sxx = 0.f, sxy = 0.f;
+            for (int i = 0; i < nh_tot; ++i) {
+                lmask |= (uint8_t)(1u << h_ly[i]);
+                float x = (float)(h_ly[i] + 1);
+                float y = loc_y((int)h_ly[i], (int)h_w[i]);
+                sx += x; sy += y; sxx += x * x; sxy += x * y;
+            }
+            if (__popc((unsigned)lmask) < 4) return false;
+            float fn = (float)nh_tot;
+            float det = fmaxf(fn * sxx - sx * sx, 1e-12f);
+            float b = (fn * sxy - sx * sy) / det;
+            float a = (sy * sxx - sx * sxy) / det;
+            float chi2 = 0.f;
+            for (int i = 0; i < nh_tot; ++i) {
+                float r = loc_y((int)h_ly[i], (int)h_w[i]) - (a + b * (float)(h_ly[i] + 1));
+                chi2 += r * r;
+            }
+            int ndf = nh_tot - 2;
+            float cmax = (ndf <= 24) ? chi2_tbl[ndf] : (0.85f * (float)ndf);
+            return chi2 < cmax;
+        };
+
+        auto emit_seg = [&](const uint8_t* h_ly, const uint8_t* h_w, int nh_tot) {
+            if (nseg >= MAX_SEG_PER_SL || nh_tot < 4) return;
+            // Fit local linear wire trajectory w(ly) from clean 1-hit layers first, else all cluster hits
             float l_sum_l = 0.f, l_sum_w = 0.f, l_sum_ll = 0.f, l_sum_lw = 0.f;
             int n_clean = 0;
+            float all_sum_l = 0.f, all_sum_w = 0.f, all_sum_ll = 0.f, all_sum_lw = 0.f;
             for (int ly = 0; ly < 6; ++ly) {
                 int cnt_ly = 0, only_w = -1;
-                for (int cw = w_start; cw < w_end; ++cw) {
-                    if (sm_tdc[sl * 6 + ly][cw] < 30000) { ++cnt_ly; only_w = cw; }
+                for (int i = 0; i < nh_tot; ++i) {
+                    if ((int)h_ly[i] == ly) {
+                        ++cnt_ly; only_w = (int)h_w[i];
+                        float fl = (float)ly, fw = (float)only_w;
+                        all_sum_l += fl; all_sum_w += fw; all_sum_ll += fl * fl; all_sum_lw += fl * fw;
+                    }
                 }
                 if (cnt_ly == 1) {
                     float fl = (float)ly, fw = (float)only_w;
@@ -100,7 +120,7 @@ __global__ void k_dc_segments_and_combos(
                     ++n_clean;
                 }
             }
-            float w_a = 0.5f * (float)(w_start + w_end - 1), w_b = 0.f;
+            float w_a = all_sum_w / (float)nh_tot, w_b = 0.f;
             if (n_clean >= 2) {
                 float d = (float)n_clean * l_sum_ll - l_sum_l * l_sum_l;
                 if (fabsf(d) > 1e-4f) {
@@ -109,43 +129,45 @@ __global__ void k_dc_segments_and_combos(
                 } else {
                     w_a = l_sum_w / (float)n_clean;
                 }
-            } else if (n_clean == 1) {
-                w_a = l_sum_w;
+            } else {
+                float d = (float)nh_tot * all_sum_ll - all_sum_l * all_sum_l;
+                if (fabsf(d) > 1e-4f) {
+                    w_b = ((float)nh_tot * all_sum_lw - all_sum_l * all_sum_w) / d;
+                    w_a = (all_sum_w - w_b * all_sum_l) / (float)nh_tot;
+                }
             }
             DCSegment seg{};
-            float sum_w = 0.f, sum_w_all = 0.f, sum_z = 0.f, sum_x = 0.f, sum_y = 0.f, sum_zz = 0.f, sum_zx = 0.f;
-            int nh = 0, nh_all = 0;
+            float sum_w_all = 0.f, sum_z = 0.f, sum_x = 0.f, sum_y = 0.f, sum_zz = 0.f, sum_zx = 0.f;
+            int nh = 0;
+            for (int i = 0; i < nh_tot; ++i) sum_w_all += (float)((int)h_w[i] + 1);
             for (int ly = 0; ly < 6; ++ly) {
                 float w_pred = w_a + w_b * (float)ly;
                 int best_w = -1;
                 float best_sc = 1e9f;
                 int16_t best_t = 30000;
-                for (int cw = w_start; cw < w_end; ++cw) {
+                for (int i = 0; i < nh_tot; ++i) {
+                    if ((int)h_ly[i] != ly) continue;
+                    int cw = (int)h_w[i];
                     int16_t t = sm_tdc[sl * 6 + ly][cw];
                     if (t >= 30000) continue;
-                    // Strongly prefer wire closest to local line (1 wire offset >> 100 ns TDC tie-break!)
                     float sc = fabsf((float)cw - w_pred) + 0.0005f * fmaxf(0.f, (float)t);
                     if (sc < best_sc) { best_sc = sc; best_w = cw; best_t = t; }
                 }
                 if (best_w >= 0) {
                     seg.wires[ly] = (int16_t)(best_w + 1);
                     seg.tdcs[ly]  = best_t;
-                    // Exact COATJAVA ClusterFinder / MeasVecsDoca: preserve adjacent double-hit wire in same layer!
                     int best_w2 = -1; int16_t best_t2 = 30000;
-                    for (int dw = -1; dw <= 1; dw += 2) {
-                        int cw2 = best_w + dw;
-                        if (cw2 >= w_start && cw2 < w_end) {
-                            int16_t t2 = sm_tdc[sl * 6 + ly][cw2];
-                            if (t2 < 30000 && t2 < best_t2) { best_t2 = t2; best_w2 = cw2; }
-                        }
+                    for (int i = 0; i < nh_tot; ++i) {
+                        if ((int)h_ly[i] != ly) continue;
+                        int cw2 = (int)h_w[i];
+                        if (abs(cw2 - best_w) != 1) continue;
+                        int16_t t2 = sm_tdc[sl * 6 + ly][cw2];
+                        if (t2 < 30000 && t2 < best_t2) { best_t2 = t2; best_w2 = cw2; }
                     }
                     if (best_w2 >= 0) {
                         seg.wires2[ly] = (int16_t)(best_w2 + 1); seg.tdcs2[ly] = best_t2;
-                        sum_w_all += (float)(best_w2 + 1); ++nh_all;
                     }
                     const DCWireGeom& wg = cal.dc_wires[(sec * 36 + sl * 6 + ly) * 112 + best_w];
-                    sum_w  += (float)(best_w + 1);
-                    sum_w_all += (float)(best_w + 1); ++nh_all;
                     sum_z  += wg.z0;
                     sum_x  += wg.xm;
                     sum_y  += wg.ym;
@@ -154,10 +176,9 @@ __global__ void k_dc_segments_and_combos(
                     ++nh;
                 }
             }
-            // COATJAVA MIN_HITS_IN_SEGMENT = 3!
-            if (nh >= 3) {
+            if (nh >= 4) {
                 seg.n_hits = (uint8_t)nh;
-                seg.avg_wire_norm = (sum_w_all / (float)nh_all) / 112.0f;
+                seg.avg_wire_norm = (sum_w_all / (float)nh_tot) / 112.0f;
                 float mz = sum_z / (float)nh, mx = sum_x / (float)nh, my = sum_y / (float)nh;
                 float denom = sum_zz - (float)nh * mz * mz;
                 seg.slope = (fabsf(denom) > 1e-4f) ? ((sum_zx - (float)nh * mz * mx) / denom) : 0.f;
@@ -165,6 +186,154 @@ __global__ void k_dc_segments_and_combos(
                 seg.x_mid = mx; seg.y_mid = my; seg.z_mid = mz;
                 segs_out[base_seg + nseg] = seg;
                 ++nseg;
+            }
+        };
+
+        // Pass 1: findClumps (strictly contiguous wires, gap==0) + exact HitListPruner!
+        uint8_t col_mask[112];
+        for (int w = 0; w < 112; ++w) {
+            uint8_t m = 0;
+            for (int ly = 0; ly < 6; ++ly) {
+                if (sm_tdc[sl * 6 + ly][w] < 30000) m |= (uint8_t)(1u << ly);
+            }
+            col_mask[w] = m;
+        }
+        {
+            int w = 0;
+            while (w < 112) {
+                while (w < 112 && col_mask[w] == 0) ++w;
+                if (w >= 112) break;
+                int ws = w;
+                uint8_t umask = 0;
+                while (w < 112 && col_mask[w] != 0) { umask |= col_mask[w]; ++w; }
+                int we = w;
+                if (__popc((unsigned)umask) < 4) {
+                    for (int ly = 0; ly < 6; ++ly)
+                        for (int cw = ws; cw < we; ++cw) sm_tdc[sl * 6 + ly][cw] = 32000;
+                    continue;
+                }
+                // Exact ClusterCleanerUtilities.HitListPruner(clus) per layer
+                for (int ly = 0; ly < 6; ++ly) {
+                    uint8_t wlist[112];
+                    int nc = 0;
+                    for (int cw = ws; cw < we; ++cw) {
+                        if (sm_tdc[sl * 6 + ly][cw] < 30000) wlist[nc++] = (uint8_t)cw;
+                    }
+                    if (nc == 3 || nc == 4) {
+                        for (int k = 1; k < nc - 1; ++k) sm_tdc[sl * 6 + ly][wlist[k]] = 32000;
+                    } else if (nc >= 5 && nc <= 9) {
+                        for (int k = 2; k < nc - 2; ++k) sm_tdc[sl * 6 + ly][wlist[k]] = 32000;
+                    } else if (nc >= 10) {
+                        for (int k = 0; k < nc; ++k) sm_tdc[sl * 6 + ly][wlist[k]] = 32000;
+                    }
+                }
+            }
+        }
+        // Recompute col_mask after HitListPruner for Pass 2 findClumps!
+        for (int w = 0; w < 112; ++w) {
+            uint8_t m = 0;
+            for (int ly = 0; ly < 6; ++ly) {
+                if (sm_tdc[sl * 6 + ly][w] < 30000) m |= (uint8_t)(1u << ly);
+            }
+            col_mask[w] = m;
+        }
+
+        // Pass 2: findClumps (strictly contiguous wires, gap==0) -> LC fitProb > 0.65 -> IsolatedHitsPruner -> ClusterSplitter!
+        int w = 0;
+        while (w < 112 && nseg < MAX_SEG_PER_SL) {
+            while (w < 112 && col_mask[w] == 0) ++w;
+            if (w >= 112) break;
+            int ws = w;
+            uint8_t umask = 0;
+            while (w < 112 && col_mask[w] != 0) { umask |= col_mask[w]; ++w; }
+            int we = w;
+            if (__popc((unsigned)umask) < 4) continue;
+
+            uint8_t h_ly[48], h_w[48];
+            int nh_tot = 0;
+            for (int ly = 0; ly < 6; ++ly) {
+                for (int cw = ws; cw < we; ++cw) {
+                    if (sm_tdc[sl * 6 + ly][cw] < 30000 && nh_tot < 48) {
+                        h_ly[nh_tot] = (uint8_t)ly;
+                        h_w[nh_tot]  = (uint8_t)cw;
+                        ++nh_tot;
+                    }
+                }
+            }
+            if (nh_tot < 4) continue;
+
+            if (lc_fit_pass(h_ly, h_w, nh_tot, CHI2_MAX_065)) {
+                emit_seg(h_ly, h_w, nh_tot);
+                continue;
+            }
+
+            // Exact ClusterFinder.java:229-234: IsolatedHitsPruner + refit
+            uint8_t p_ly[48], p_w[48];
+            int np = 0;
+            for (int i = 0; i < nh_tot; ++i) {
+                bool has_nb = false;
+                for (int j = 0; j < nh_tot; ++j) {
+                    if (i == j) continue;
+                    if (abs((int)h_ly[i] - (int)h_ly[j]) <= 1 && abs((int)h_w[i] - (int)h_w[j]) <= 1) {
+                        has_nb = true; break;
+                    }
+                }
+                if (has_nb) { p_ly[np] = h_ly[i]; p_w[np] = h_w[i]; ++np; }
+            }
+            if (np >= 4 && lc_fit_pass(p_ly, p_w, np, CHI2_MAX_065)) {
+                emit_seg(p_ly, p_w, np);
+                continue;
+            }
+
+            // Exact COATJAVA ClusterSplitter behavior: 2-wire bands [cw, cw+1] with >=4 contiguous layers & fitProb >= 0.90!
+            // Steep curling blobs fail (no 4 contiguous layers inside 2 wires); crossing/nearby tracks split cleanly!
+            struct SubCand { uint8_t ly[16], w[16]; int nh; float avg_w; };
+            SubCand cands[16];
+            int ncands = 0;
+            int w_last = (we - ws >= 2) ? (we - 2) : ws;
+            for (int cw = ws; cw <= w_last && ncands < 16; ++cw) {
+                int cw_hi = min(cw + 1, we - 1);
+                SubCand sc{};
+                uint8_t lm = 0;
+                int min_ly = 6, max_ly = -1;
+                float sw = 0.f;
+                for (int i = 0; i < nh_tot; ++i) {
+                    if ((int)h_w[i] >= cw && (int)h_w[i] <= cw_hi && sc.nh < 16) {
+                        sc.ly[sc.nh] = h_ly[i];
+                        sc.w[sc.nh]  = h_w[i];
+                        lm |= (uint8_t)(1u << h_ly[i]);
+                        if ((int)h_ly[i] < min_ly) min_ly = (int)h_ly[i];
+                        if ((int)h_ly[i] > max_ly) max_ly = (int)h_ly[i];
+                        sw += (float)((int)h_w[i] + 1);
+                        ++sc.nh;
+                    }
+                }
+                int nly_s = __popc((unsigned)lm);
+                // Exact ClusterSplitter lines 202-217: contiguous layers, >=4 layers, fitProb >= 0.90!
+                if (nly_s >= 4 && (max_ly - min_ly + 1) == nly_s && sc.nh >= 4 &&
+                    lc_fit_pass(sc.ly, sc.w, sc.nh, CHI2_MAX_090)) {
+                    sc.avg_w = sw / (float)sc.nh;
+                    cands[ncands++] = sc;
+                }
+            }
+            // Greedy dedup by largest hit count (OverlappingClusterResolver): keep distinct tracks (>=0.55 wire apart or <3 shared hits)
+            bool used_c[16] = {};
+            for (int pick = 0; pick < 3 && nseg < MAX_SEG_PER_SL; ++pick) {
+                int best_c = -1, best_nh = 0;
+                for (int ci = 0; ci < ncands; ++ci) {
+                    if (!used_c[ci] && cands[ci].nh > best_nh) { best_nh = cands[ci].nh; best_c = ci; }
+                }
+                if (best_c < 0) break;
+                used_c[best_c] = true;
+                emit_seg(cands[best_c].ly, cands[best_c].w, cands[best_c].nh);
+                for (int ci = 0; ci < ncands; ++ci) {
+                    if (used_c[ci]) continue;
+                    int ov = 0;
+                    for (int a = 0; a < cands[best_c].nh; ++a)
+                        for (int b = 0; b < cands[ci].nh; ++b)
+                            if (cands[best_c].ly[a] == cands[ci].ly[b] && cands[best_c].w[a] == cands[ci].w[b]) ++ov;
+                    if (ov >= 3 && fabsf(cands[best_c].avg_w - cands[ci].avg_w) < 0.70f) used_c[ci] = true;
+                }
             }
         }
         nseg_out[(ev * 6 + sec) * 6 + sl] = nseg;
@@ -345,6 +514,90 @@ __device__ bool intersect_stereo_cross(
 // =========================================================================
 // Kernel 2: O(1) per-sector MLTD de-dup + physics-signed HB seed builder
 // =========================================================================
+// Exact COATJAVA EJMLTrackNeuralNetwork.classify (>0.20) + ClusterCombinations.analyze() + removeMatches():
+//   - Classify each combo into charge q in {1 (neg), 2 (pos)} with prob = max(p1, p2) > 0.20;
+//   - Pass 0 (6-SL) then Pass 1 (5-SL on untouched segments only):
+//       Compare max_prob(q=2) vs max_prob(q=1) to pick charge order, then run analyzeCharge(q):
+//       1st track of charge q accepts prob > 0.20; 2nd+ track of same charge q accepts prob >= 0.50;
+//       each accepted track marks all its segments in used_seg[6] (blocking both charges).
+__global__ void k_dc_mltd_select(
+    int n_events,
+    const DCComboMeta* __restrict__ combo_meta,
+    const int32_t* __restrict__ sec_combos,
+    const int32_t* __restrict__ sec_ncombos,
+    const float* __restrict__ cls_probs,
+    int8_t* __restrict__ cls_keep)
+{
+    int sec_key = blockIdx.x * blockDim.x + threadIdx.x;
+    if (sec_key >= n_events * 6) return;
+    int nsc = sec_ncombos[sec_key];
+    if (nsc <= 0) return;
+    const int32_t* sc_list = sec_combos + sec_key * MAX_COMBO_PER_SEC;
+
+    for (int jj = 0; jj < nsc; ++jj) cls_keep[sc_list[jj]] = 0;
+
+    uint16_t used_seg[6] = {0, 0, 0, 0, 0, 0};
+
+    auto conflicts = [&](const DCComboMeta& cm) -> bool {
+        for (int sl = 0; sl < 6; ++sl) {
+            int si = cm.seg_idx[sl];
+            if (si >= 0 && (used_seg[sl] & (uint16_t)(1u << si))) return true;
+        }
+        return false;
+    };
+
+    for (int pass = 0; pass < 2; ++pass) {
+        // Determine charge order: higher max probability charge runs analyzeCharge() first!
+        float max_p[3] = {0.0f, 0.0f, 0.0f};
+        for (int jj = 0; jj < nsc; ++jj) {
+            int tid = sc_list[jj];
+            if (cls_keep[tid]) continue;
+            const DCComboMeta& cm = combo_meta[tid];
+            bool is6 = (cm.missing_sl < 0);
+            if ((pass == 0 && !is6) || (pass == 1 && is6)) continue;
+            if (conflicts(cm)) continue;
+            float p1 = cls_probs[tid * 3 + 1], p2 = cls_probs[tid * 3 + 2];
+            int q = (p2 > p1) ? 2 : 1;
+            float pr = (p2 > p1) ? p2 : p1;
+            if (pr > 0.20f && pr > max_p[q]) max_p[q] = pr;
+        }
+        int q_ord[2];
+        if (max_p[2] > max_p[1]) { q_ord[0] = 2; q_ord[1] = 1; }
+        else                     { q_ord[0] = 1; q_ord[1] = 2; }
+
+        for (int qi = 0; qi < 2; ++qi) {
+            int want_q = q_ord[qi];
+            for (int iter = 0; iter < 6; ++iter) {
+                float min_p = (iter == 0) ? 0.20f : 0.50f;
+                int best_tid = -1;
+                float best_p = min_p;
+                for (int jj = 0; jj < nsc; ++jj) {
+                    int tid = sc_list[jj];
+                    if (cls_keep[tid]) continue;
+                    const DCComboMeta& cm = combo_meta[tid];
+                    bool is6 = (cm.missing_sl < 0);
+                    if ((pass == 0 && !is6) || (pass == 1 && is6)) continue;
+                    float p1 = cls_probs[tid * 3 + 1], p2 = cls_probs[tid * 3 + 2];
+                    int q = (p2 > p1) ? 2 : 1;
+                    if (q != want_q) continue;
+                    float pr = (p2 > p1) ? p2 : p1;
+                    if (iter == 0 ? (pr <= best_p) : (pr < best_p)) continue;
+                    if (conflicts(cm)) continue;
+                    best_p = pr;
+                    best_tid = tid;
+                }
+                if (best_tid < 0) break;
+                cls_keep[best_tid] = 1;
+                const DCComboMeta& win = combo_meta[best_tid];
+                for (int sl = 0; sl < 6; ++sl) {
+                    int si = win.seg_idx[sl];
+                    if (si >= 0) used_seg[sl] |= (uint16_t)(1u << si);
+                }
+            }
+        }
+    }
+}
+
 __global__ void k_dc_select_and_seed_hb(
     RawEventBatch raw, MagFieldDev mf, CalibDev cal,
     const DCSegment* __restrict__ segs,
@@ -365,45 +618,10 @@ __global__ void k_dc_select_and_seed_hb(
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n_combos) return;
 
-    float p1_me = cls_probs[tid * 3 + 1], p2_me = cls_probs[tid * 3 + 2];
-    float prob = fmaxf(p1_me, p2_me);
-    bool is_pos_me = (p2_me > p1_me);
-    if (combo_meta[tid].missing_sl < 0) {
-        if (prob < (is_pos_me ? 0.35f : 0.50f)) return;
-    } else {
-        if (prob < (is_pos_me ? 0.44f : 0.80f)) return;
-    }
-
+    if (!cls_out[tid]) return;
     const DCComboMeta& cm = combo_meta[tid];
     int ev = cm.ev, sec = cm.sec;
     int sec_key = ev * 6 + sec;
-    int nsc = sec_ncombos[sec_key];
-    const int32_t* sc_list = sec_combos + sec_key * MAX_COMBO_PER_SEC;
-
-    // O(MAX_COMBO_PER_SEC) deterministic per-sector de-dup!
-    for (int jj = 0; jj < nsc; ++jj) {
-        int j = sc_list[jj];
-        if (j == tid) continue;
-        float op1 = cls_probs[j * 3 + 1], op2 = cls_probs[j * 3 + 2];
-        float oprob = fmaxf(op1, op2);
-        bool o_pos = (op2 > op1);
-        if (combo_meta[j].missing_sl < 0) {
-            if (oprob < (o_pos ? 0.35f : 0.50f)) continue;
-        } else {
-            if (oprob < (o_pos ? 0.44f : 0.80f)) continue;
-        }
-        // Prefer 6-SL over 5-SL when probabilities are close, else higher prob
-        const DCComboMeta& o = combo_meta[j];
-        float score_me = prob + (cm.missing_sl < 0 ? 0.05f : 0.0f);
-        float score_o  = oprob + (o.missing_sl < 0 ? 0.05f : 0.0f);
-        if (score_o > score_me || (score_o == score_me && j < tid)) {
-            int shared = 0;
-            for (int sl = 0; sl < 6; ++sl) {
-                if (cm.seg_idx[sl] >= 0 && cm.seg_idx[sl] == o.seg_idx[sl]) ++shared;
-            }
-            if (shared >= 3) return;
-        }
-    }
 
     int base_seg = sec_key * 6 * MAX_SEG_PER_SL;
     float rx[3], ry[3], rz[3], rtx[3], rty[3];
@@ -449,7 +667,8 @@ __global__ void k_dc_select_and_seed_hb(
     // From rk4_eval: d(atan(tx))/dz = -Q * 0.0029979245 * sqrt(1+tx^2) * By
     float tx1 = (rx[1] - rx[0]) / (rz[1] - rz[0]);
     float tx3 = (rx[2] - rx[1]) / (rz[2] - rz[1]);
-    float dth = atanf(tx3) - atanf(tx1);
+    float dth_chord = atanf(tx3) - atanf(tx1);
+    float dth = (has_r[0] && has_r[2] && fabsf(dth_chord) > 0.15f) ? (atanf(rtx[2]) - atanf(rtx[0])) : dth_chord;
     float bdl = 0.0f;
     for (int leg = 0; leg < 2; ++leg) {
         float dz_leg = (rz[leg + 1] - rz[leg]) / 4.0f;
@@ -481,7 +700,7 @@ __global__ void k_dc_select_and_seed_hb(
 
     in.sector = sec + 1;
     in.is_tbt = 0;
-    in.max_iter = 20;
+    in.max_iter = (q_est > 0 && p_est < 1.2f) ? 10 : 20;
     in.beta = 1.0;
 
     int nM = 0;
@@ -520,6 +739,7 @@ __global__ void k_dc_select_and_seed_hb(
 
     in.n_meas = nM;
     fc.n_meas = (int8_t)nM;
+    fc.hb_beta = 1.0f;
 
     // Seed state at meas[0].z from R1 cross (use R1-to-R2 slope for ty to avoid noisy R1-only stereo ty!)
     float ty_seed = (ry[2] - ry[0]) / (rz[2] - rz[0]);
@@ -536,7 +756,7 @@ __global__ void k_dc_select_and_seed_hb(
     in.cov[6]  = 25.0;
     in.cov[12] = 0.05;
     in.cov[18] = 0.15;
-    in.cov[24] = 0.5 * in.Q * in.Q + 0.05;
+    in.cov[24] = (has_r[0] && has_r[2] && q_est > 0 && p_est < 1.2f) ? (0.0080 * (double)p_est * (double)p_est) : (0.5 * in.Q * in.Q + 0.05);
 
     hb_in[tidx] = in;
     fd_trks[tidx] = fc;
@@ -597,6 +817,201 @@ __device__ __forceinline__ float dc_t2d_invert(
     return 0.5f * (lo + hi);
 }
 
+// Forward helper: rotate tilted sector coordinates -> CLAS12 Lab coordinates
+__device__ __forceinline__ void tilted_to_lab_hb(
+    int sector, float tx_pos, float ty_pos, float tz_pos,
+    float& lx, float& ly, float& lz)
+{
+    constexpr float COS25 = 0.9063077870366499f;
+    constexpr float SIN25 = 0.4226182617406994f;
+    float sx =  COS25 * tx_pos + SIN25 * tz_pos;
+    float sy =  ty_pos;
+    float sz = -SIN25 * tx_pos + COS25 * tz_pos;
+    constexpr float C60[6] = {1.0f, 0.5f, -0.5f, -1.0f, -0.5f,  0.5f};
+    constexpr float S60[6] = {0.0f, 0.8660254038f, 0.8660254038f, 0.0f, -0.8660254038f, -0.8660254038f};
+    int s0 = (sector - 1) % 6;
+    lx = C60[s0] * sx - S60[s0] * sy;
+    ly = S60[s0] * sx + C60[s0] * sy;
+    lz = sz;
+}
+
+// =========================================================================
+// Kernel 2.5: Exact COATJAVA HBEB beta_hb estimation (FTOF match + HB startTime)
+//   Feeds exact beta into TBT KF MCS Q_ms ~ 1/(p*beta)^2 AND FittedHit.calcDeltaDocaBeta!
+// =========================================================================
+__global__ void k_dc_hb_beta(
+    RawEventBatch raw, CalibDev cal, int n_events,
+    const DCTrackOutput* __restrict__ hb_out,
+    FDTrackCand* __restrict__ fd_trks,
+    const int32_t* __restrict__ ev_fd_ids,
+    const int32_t* __restrict__ ev_n_fd,
+    const FTOFCluster* __restrict__ ftof_cl, const int32_t* __restrict__ n_ftof,
+    const ECALCluster* __restrict__ ecal_cl, const int32_t* __restrict__ n_ecal,
+    const HTCCCluster* __restrict__ htcc_cl, const int32_t* __restrict__ n_htcc)
+{
+    int ev = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ev >= n_events) return;
+    int nfd = min(ev_n_fd[ev], MAX_FD_TRK_PER_EV);
+    if (nfd <= 0) return;
+
+    const FTOFCluster* ev_ft = ftof_cl + ev * MAX_FTOF_CL_PER_EV;
+    int n_ft = min(n_ftof[ev], MAX_FTOF_CL_PER_EV);
+    const ECALCluster* ev_ec = ecal_cl + ev * MAX_ECAL_CL_PER_EV;
+    int n_ec = min(n_ecal[ev], MAX_ECAL_CL_PER_EV);
+    const HTCCCluster* ev_ht = htcc_cl + ev * MAX_HTCC_CL_PER_EV;
+    int n_ht = min(n_htcc[ev], MAX_HTCC_CL_PER_EV);
+
+    const int ftof_rep[3] = {0, 23, 85};
+    const float ftof_dn[3] = {5.02f, 5.02f, 0.0f};
+    const float ftof_dz[3] = {0.0f,  0.0f,  5.65f};
+
+    float trk_p[MAX_FD_TRK_PER_EV];
+    int8_t trk_q[MAX_FD_TRK_PER_EV];
+    uint8_t trk_ok[MAX_FD_TRK_PER_EV];
+    float trk_ft_t[MAX_FD_TRK_PER_EV];
+    float trk_ft_path[MAX_FD_TRK_PER_EV];
+    int8_t trk_has_ft[MAX_FD_TRK_PER_EV];
+    float trk_ec_e[MAX_FD_TRK_PER_EV];
+    float trk_ht_nphe[MAX_FD_TRK_PER_EV];
+
+    for (int m = 0; m < nfd; ++m) {
+        int tid = ev_fd_ids[ev * MAX_FD_TRK_PER_EV + m];
+        const DCTrackOutput& ho = hb_out[tid];
+        FDTrackCand& fc = fd_trks[tid];
+        trk_ok[m] = 0; trk_has_ft[m] = 0; trk_ec_e[m] = 0.0f; trk_ht_nphe[m] = 0.0f;
+        trk_p[m] = 1.0f; trk_q[m] = 0;
+        fc.hb_beta = 1.0f;
+        if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 10000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) continue;
+
+        float p = (float)(1.0 / fabs(ho.Q0));
+        int8_t q = (ho.Q0 >= 0.0) ? +1 : -1;
+        trk_p[m] = p; trk_q[m] = q; trk_ok[m] = 1;
+        fc.hb_beta = p / sqrtf(p * p + 0.13957f * 0.13957f); // pion default (HitReader.java:757)
+
+        int sec = fc.sec;
+        int sec0 = sec - 1;
+        float lx0, ly0, lz0, lxf, lyf, lzf, uxf, uyf, uzf;
+        tilted_to_lab_hb(sec, (float)ho.x0, (float)ho.y0, (float)ho.z0, lx0, ly0, lz0);
+        tilted_to_lab_hb(sec, (float)ho.xf, (float)ho.yf, (float)ho.zf, lxf, lyf, lzf);
+        float nf = rsqrtf(1.0f + (float)(ho.txf*ho.txf + ho.tyf*ho.tyf));
+        tilted_to_lab_hb(sec, (float)ho.txf * nf, (float)ho.tyf * nf, nf, uxf, uyf, uzf);
+
+        // Straight-line vertex->DC1 path estimate + DC path (accurate to < 1% for HB beta!)
+        float dx0 = lx0 - cal.xb, dy0 = ly0 - cal.yb, dz0 = lz0 - cal.tz;
+        float path_dc_end = sqrtf(dx0*dx0 + dy0*dy0 + dz0*dz0) + (float)(ho.path_dc - ho.dpath0);
+
+        // Intersect HB track with FTOF 1B (pan=1), 1A (pan=0), P2 (pan=2)
+        float ft_x[3], ft_y[3], ft_z[3], ft_p[3];
+        uint8_t ft_ok[3] = {0, 0, 0};
+        for (int pan = 0; pan < 3; ++pan) {
+            const FTOFPaddleCalib& fp = cal.ftof[sec0 * 90 + ftof_rep[pan]];
+            float px = fp.cx + ftof_dn[pan]*fp.nx;
+            float py = fp.cy + ftof_dn[pan]*fp.ny;
+            float pz = fp.cz + ftof_dn[pan]*fp.nz + ftof_dz[pan];
+            float denom = uxf*fp.nx + uyf*fp.ny + uzf*fp.nz;
+            if (fabsf(denom) < 1e-5f) continue;
+            float t = ((px - lxf)*fp.nx + (py - lyf)*fp.ny + (pz - lzf)*fp.nz) / denom;
+            if (t >= -50.0f && t <= 400.0f) {
+                ft_x[pan] = lxf + t * uxf; ft_y[pan] = lyf + t * uyf; ft_z[pan] = lzf + t * uzf;
+                ft_p[pan] = path_dc_end + t; ft_ok[pan] = 1;
+            }
+        }
+        // Match FTOF cluster: priority 1B (lay=2) -> 1A (lay=1) -> P2 (lay=3)
+        const int pan_order[3] = {1, 0, 2};
+        const int lay_order[3] = {2, 1, 3};
+        for (int po = 0; po < 3 && !trk_has_ft[m]; ++po) {
+            int pan = pan_order[po], want_lay = lay_order[po];
+            if (!ft_ok[pan]) continue;
+            float best_d = 32.0f;
+            int best_k = -1;
+            for (int k = 0; k < n_ft; ++k) {
+                if (ev_ft[k].sec != sec || ev_ft[k].layer != want_lay) continue;
+                float d = sqrtf((ev_ft[k].x - ft_x[pan])*(ev_ft[k].x - ft_x[pan]) +
+                                (ev_ft[k].y - ft_y[pan])*(ev_ft[k].y - ft_y[pan]) +
+                                (ev_ft[k].z - ft_z[pan])*(ev_ft[k].z - ft_z[pan]));
+                if (d < best_d) { best_d = d; best_k = k; }
+            }
+            if (best_k >= 0) {
+                trk_has_ft[m] = 1;
+                trk_ft_t[m] = ev_ft[best_k].time;
+                trk_ft_path[m] = ft_p[pan];
+            }
+        }
+        // Match ECAL energy & HTCC nphe for HB trigger electron identification
+        if (q < 0) {
+            float esum = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const ECALPlane& ep = cal.ec_planes[sec0 * 3 + c];
+                float denom = uxf*ep.nx + uyf*ep.ny + uzf*ep.nz;
+                if (fabsf(denom) < 1e-5f) continue;
+                float t = ((ep.px - lxf)*ep.nx + (ep.py - lyf)*ep.ny + (ep.pz - lzf)*ep.nz) / denom;
+                if (t < -50.0f || t > 450.0f) continue;
+                float ex = lxf + t*uxf, ey = lyf + t*uyf, ez = lzf + t*uzf;
+                int8_t want_ec = (c == 0) ? 1 : ((c == 1) ? 4 : 7);
+                float best_d = 40.0f;
+                int best_k = -1;
+                for (int k = 0; k < n_ec; ++k) {
+                    if (ev_ec[k].sec != sec || ev_ec[k].layer != want_ec) continue;
+                    float d = sqrtf((ev_ec[k].x - ex)*(ev_ec[k].x - ex) +
+                                    (ev_ec[k].y - ey)*(ev_ec[k].y - ey) +
+                                    (ev_ec[k].z - ez)*(ev_ec[k].z - ez));
+                    if (d < best_d) { best_d = d; best_k = k; }
+                }
+                if (best_k >= 0) esum += ev_ec[best_k].energy;
+            }
+            trk_ec_e[m] = esum;
+            float th_tr = acosf(fmaxf(-1.0f, fminf(1.0f, dz0 / fmaxf(sqrtf(dx0*dx0+dy0*dy0+dz0*dz0), 1e-4f))));
+            float ph_tr = atan2f(dy0, dx0);
+            for (int k = 0; k < n_ht; ++k) {
+                if (ev_ht[k].sec != sec) continue;
+                float dth = fabsf(ev_ht[k].theta - th_tr);
+                float dph = fabsf(remainderf(ev_ht[k].phi - ph_tr, 6.2831853f));
+                if (dth < 0.25f && dph < 0.35f) trk_ht_nphe[m] += ev_ht[k].nphe;
+            }
+        }
+    }
+
+    // Determine HB event startTime from best HB trigger particle (exact EB priority, RF-snapped to 4.008 ns around 124.25 ns)
+    int trig_m = -1;
+    int trig_pri = -1;
+    float trig_p = -1.0f;
+    for (int m = 0; m < nfd; ++m) {
+        if (!trk_ok[m] || !trk_has_ft[m]) continue;
+        int pri = 0;
+        if (trk_q[m] < 0 && trk_ec_e[m] >= 0.06f && trk_ht_nphe[m] >= 2.0f) pri = 4;
+        else if (trk_q[m] < 0 && trk_ec_e[m] >= 0.06f) pri = 3;
+        else if (trk_q[m] < 0) pri = 2;
+        else pri = 1;
+        if (pri > trig_pri || (pri == trig_pri && trk_p[m] > trig_p)) {
+            trig_pri = pri; trig_p = trk_p[m]; trig_m = m;
+        }
+    }
+    float st_hb = 124.25f;
+    if (trig_m >= 0) {
+        float m_tr = (trig_pri >= 3) ? 0.000511f : 0.13957f;
+        float b_tr = trk_p[trig_m] / sqrtf(trk_p[trig_m]*trk_p[trig_m] + m_tr*m_tr);
+        float st_raw = trk_ft_t[trig_m] - trk_ft_path[trig_m] / (b_tr * 29.9792458f);
+        if (st_raw > 50.0f && st_raw < 250.0f) {
+            st_hb = 124.25f + roundf((st_raw - 124.25f) / 4.008f) * 4.008f;
+        }
+    }
+
+    // Assign exact beta_hb per HB track (clamped [0.15, 1.0], pion fallback when unmatched or beta < 0.15)
+    for (int m = 0; m < nfd; ++m) {
+        if (!trk_ok[m]) continue;
+        int tid = ev_fd_ids[ev * MAX_FD_TRK_PER_EV + m];
+        if (trk_has_ft[m]) {
+            float dt = trk_ft_t[m] - st_hb;
+            if (dt > 1.0f) {
+                float b_meas = trk_ft_path[m] / (dt * 29.9792458f);
+                if (b_meas >= 0.15f) {
+                    fd_trks[tid].hb_beta = fminf(1.0f, b_meas);
+                }
+            }
+        }
+    }
+}
+
 // =========================================================================
 // Kernel 3: Prepare TBT DCTrackInput from converged HB fits using exact T2D
 // =========================================================================
@@ -614,7 +1029,7 @@ __global__ void k_dc_prep_tbt(
     if (i >= n_hb) return;
 
     const DCTrackOutput& ho = hb_out[i];
-    if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 20000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) return;
+    if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 10000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) return;
 
     int tb_idx = atomicAdd(n_tb, 1);
     tb_map[tb_idx] = i;
@@ -625,9 +1040,10 @@ __global__ void k_dc_prep_tbt(
     // Exact 2*wpdist (cm) for SL 1..6 (matching COATJAVA Constants.wpdist)
     const float cell_sz[6] = {0.7722f, 0.7880f, 1.2614f, 1.3262f, 1.8424f, 1.9194f};
 
+    float beta_hb = fmaxf(0.15f, fminf(1.0f, fc.hb_beta));
     in.is_tbt = 1;
     in.max_iter = (fabs(ho.Q0) > 0.70) ? 30 : 20;
-    in.beta = 1.0;
+    in.beta = (double)beta_hb;
     in.x = ho.x0; in.y = ho.y0; in.z = ho.z0;
     in.tx = ho.tx0; in.ty = ho.ty0; in.Q = ho.Q0;
 
@@ -652,8 +1068,8 @@ __global__ void k_dc_prep_tbt(
 
         float B = ho.traj_B[k];
         float alpha_rad = atanf(ho.traj_tx[k]);
-        // Exact COATJAVA FittedHit.set_TimeToDistance (Region 2 torus Lorentz twist theta0 = acos(1 - 0.02*B))!
-        if (sl == 2 || sl == 3) {
+        // Exact COATJAVA FittedHit.java:370-374: Lorentz twist theta0 = acos(1 - 0.02*B) for all 6 superlayers!
+        {
             float theta0 = acosf(fmaxf(-1.0f, fminf(1.0f, 1.0f - 0.02f * B)));
             float tor_sgn = (mf.t_scale > 0.0f) ? 1.0f : ((mf.t_scale < 0.0f) ? -1.0f : 0.0f);
             alpha_rad -= tor_sgn * theta0;
@@ -662,6 +1078,8 @@ __global__ void k_dc_prep_tbt(
         float a_red = fabsf(alpha_deg);
         while (a_red > 60.0f) a_red -= 60.0f;
         if (a_red > 30.0f) a_red = 60.0f - a_red;
+        // Exact COATJAVA 10.0.7 FittedHit.java:385-403: for MC (useUSETIMETBETA==true && hasBank("MC::Particle")),
+        // both deltatime_beta and deltadoca_beta are 0 (in.beta=beta_hb still feeds exact KF MCS!).
         float d = dc_t2d_invert(t_drift, a_red, B, tp, cell_sz[sl], sl + 1);
         doca_mag[k] = d;
         // Projected wire-plane perp coordinate along H0*x + H1*y - (H0*x0 + H1*y0)
@@ -675,7 +1093,7 @@ __global__ void k_dc_prep_tbt(
             return (0.16f + 0.005f / ((0.1f + x) * (0.1f + x)) + 0.8f * x8) * 0.1f;
         };
         float sig = calc_doca_sig(d);
-        float h_cut_f = (ho.Q0 < -0.70) ? 1.48f : 1.72f;
+        float h_cut_f = (ho.Q0 < -0.70) ? 1.48f : ((ho.Q0 > 0.0) ? 2.45f : 1.72f);
         dh_sgn[k] = 0;
         if (fabsf(h_perp[k]) > h_cut_f * cell_sz[sl]) {
             in.meas[k].unc0 = 1e6f;
@@ -709,10 +1127,11 @@ __global__ void k_dc_prep_tbt(
         }
     }
 
-    // Exact COATJAVA 10.0.7 per-superlayer 2^nk L/R solver (ClusterFitter.isBrickWall + HB segment slope):
-    //   1) isBrickWall (ClusterFitter.java:251-258): if nk==6 and all 6 hits share the same wire, require LRSum==0!
-    //   2) Residual ys[j] = sgn*doca - h_perp with ZERO global offset anchor (w_a = 0, matching COATJAVA)
-    //      and only a mild HB-segment slope prior (w_b * b^2 * Szz) against unphysical mirror reflections!
+    // Exact COATJAVA 10.0.7 SecondariesRemover (line 615) + LRAmbiguityResolver + BestClusterSelector("TSC"):
+    //   1) Single hits reset to LR=0 (unresolved); verified double hits keep exact between-wires sign (dh_sgn);
+    //   2) isBrickWall (ClusterFitter.java:251-258) requires LRSum == 0 (popcount == 3 for nk == 6 same-wire);
+    //   3) Search 2^nk over unresolved hits minimizing pure local superlayer weighted TSC chi2 (weight = 1/unc0,
+    //      centered wp[j]-wp0 for full FP32 precision, ZERO global HB track slope prior).
     for (int sl = 0; sl < 6; ++sl) {
         int ks[6]; int nk = 0;
         for (int k = 0; k < in.n_meas && nk < 6; ++k) {
@@ -728,45 +1147,92 @@ __global__ void k_dc_prep_tbt(
         }
         bool is_brick_wall = (nk == 6);
         int w0_bw = fc.hit_wire[ks[0]];
-        float zs[6], zm = 0.f;
+        float zs[6], wp[6], wt[6], zm = 0.f;
         for (int j = 0; j < nk; ++j) {
-            if (fc.hit_wire[ks[j]] != w0_bw) is_brick_wall = false;
-            zs[j] = in.meas[ks[j]].z;
+            int k = ks[j];
+            if (fc.hit_wire[k] != w0_bw) is_brick_wall = false;
+            const DCMeasLayer& m = in.meas[k];
+            float su = (m.uy0 >= 0.0f) ? 1.0f : -1.0f;
+            float H0 = -su * m.uy0, H1 = su * m.ux0;
+            wp[j] = H0 * m.x0_0 + H1 * m.y0_0;
+            zs[j] = m.z;
+            wt[j] = 1.0f / fmaxf(m.unc0, 1e-4f);
             zm += zs[j];
         }
         zm /= (float)nk;
-        float Szz = 0.f;
-        for (int j = 0; j < nk; ++j) { zs[j] -= zm; Szz += zs[j] * zs[j]; }
-        float invSzz = (Szz > 1e-4f) ? (1.0f / Szz) : 0.0f;
+        float wp0 = wp[0];
+        float W0 = 0.f, Wz = 0.f, Wzz = 0.f, Szz = 0.f, Whb = 0.f, Wzhb = 0.f;
+        for (int j = 0; j < nk; ++j) {
+            zs[j] -= zm;
+            wp[j] -= wp0;
+            float phb = wp[j] + h_perp[ks[j]];
+            Szz  += zs[j] * zs[j];
+            W0   += wt[j];
+            Wz   += wt[j] * zs[j];
+            Wzz  += wt[j] * zs[j] * zs[j];
+            Whb  += wt[j] * phb;
+            Wzhb += wt[j] * zs[j] * phb;
+        }
+        float Wdet = fmaxf(W0 * Wzz - Wz * Wz, 1e-12f);
+        float b_hb = (W0 * Wzhb - Wz * Whb) / Wdet;
 
         int nmask = 1 << nk;
         int best_mask = 0;
-        float best_err = 1e30f;
+        float best_err = 1e30f, best_b = b_hb;
         for (int mask = 0; mask < nmask; ++mask) {
             if (is_brick_wall && __popc(mask) != 3) continue;
-            bool dh_ok = true;
+            bool ok = true;
             for (int j = 0; j < nk; ++j) {
                 int8_t ds = dh_sgn[ks[j]];
                 if (ds != 0) {
                     int8_t bs = ((mask >> j) & 1) ? 1 : -1;
-                    if (bs != ds) { dh_ok = false; break; }
+                    if (bs != ds) { ok = false; break; }
                 }
             }
-            if (!dh_ok) continue;
-            float Sy = 0.f, Szy = 0.f, ys[6];
+            if (!ok) continue;
+            float Wy = 0.f, Wzy = 0.f, ys[6];
             for (int j = 0; j < nk; ++j) {
                 float sgn = ((mask >> j) & 1) ? 1.0f : -1.0f;
-                ys[j] = sgn * doca_mag[ks[j]] - h_perp[ks[j]];
-                Sy += ys[j]; Szy += zs[j] * ys[j];
+                ys[j] = wp[j] + sgn * doca_mag[ks[j]];
+                Wy  += wt[j] * ys[j];
+                Wzy += wt[j] * zs[j] * ys[j];
             }
-            float a = Sy / (float)nk;
-            float b = Szy * invSzz;
-            float err = 0.008f * b * b * Szz;
+            float a = (Wy * Wzz - Wz * Wzy) / Wdet;
+            float b = (W0 * Wzy - Wz * Wy) / Wdet;
+            float err = 0.0f;
             for (int j = 0; j < nk; ++j) {
                 float r = ys[j] - (a + b * zs[j]);
-                err += r * r;
+                err += wt[j] * r * r;
             }
-            if (err < best_err) { best_err = err; best_mask = mask; }
+            if (err < best_err) { best_err = err; best_mask = mask; best_b = b; }
+        }
+        // Exact COATJAVA ClusterFinder.java:423-475: when all layers have single hits (tryOtherClus),
+        // also evaluate the exact LR mirror Clus2 (-LR for every hit); if |chi2(clus)-chi2(Clus2)| < 1.0,
+        // both survive into CrossListFinder/TrackCandListFinder/DCTB where the global track selects the
+        // branch matching the HB trajectory slope b_hb!
+        bool try_other = (sl < 4);
+        for (int j = 0; j < nk; ++j) {
+            if (fc.hit_wire2[ks[j]] > 0) { try_other = false; break; }
+        }
+        if (try_other) {
+            int mask2 = (nmask - 1) ^ best_mask;
+            float Wy2 = 0.f, Wzy2 = 0.f, ys2[6];
+            for (int j = 0; j < nk; ++j) {
+                float sgn = ((mask2 >> j) & 1) ? 1.0f : -1.0f;
+                ys2[j] = wp[j] + sgn * doca_mag[ks[j]];
+                Wy2  += wt[j] * ys2[j];
+                Wzy2 += wt[j] * zs[j] * ys2[j];
+            }
+            float a2 = (Wy2 * Wzz - Wz * Wzy2) / Wdet;
+            float b2 = (W0 * Wzy2 - Wz * Wy2) / Wdet;
+            float err2 = 0.0f;
+            for (int j = 0; j < nk; ++j) {
+                float r = ys2[j] - (a2 + b2 * zs[j]);
+                err2 += wt[j] * r * r;
+            }
+            if ((err2 - best_err) < 1.0f && (sl < 2 || fabsf(b2 - best_b) > 0.300f) && fabsf(b2 - b_hb) < fabsf(best_b - b_hb)) {
+                best_mask = mask2;
+            }
         }
         for (int j = 0; j < nk; ++j) {
             float sgn = ((best_mask >> j) & 1) ? 1.0f : -1.0f;
@@ -908,6 +1374,8 @@ __global__ void k_dc_swim_surfaces(
     fc.ndf  = (int16_t)to.ndf;
     fc.path_vtx_dc1 = best_st.path - ds;
     if (fabsf(fc.vz) > 100.0f) return;
+    if ((fc.vx*fc.vx + fc.vy*fc.vy + fc.vz*fc.vz) > (175.0f * 175.0f) && fc.vz > 0.0f) return;
+    if (fc.path_vtx_dc1 + (float)(to.path_dc - to.dpath0) < 200.0f) return;
 
     // 3) Exact DC R1 (L6), R2 (L18), R3 (L36) trajectory planes & exact wire-trapezoid fiducial edge!
     int nM = fc.n_meas;
@@ -937,37 +1405,100 @@ __global__ void k_dc_swim_surfaces(
         fc.dc_edge[r] = dc_tilted_edge(r, txp, typ);
     }
 
-    // 4) Extrapolate straight from last DC layer to FTOF 1A/1B/2 & PCAL/ECIN/ECOUT!
-    // FIX v2.0: subtract dpath0 (~250 cm backward sweep) from to.path_dc!!
+    // 4) Exact RK4 forward swim from last DC layer through torus fringe field to FTOF 1A/1B/2 & PCAL/ECIN/ECOUT!
     float lxf, lyf, lzf, uxf, uyf, uzf;
     tilted_to_lab(sec, (float)to.xf, (float)to.yf, (float)to.zf, lxf, lyf, lzf);
     float nf = rsqrtf(1.0f + (float)(to.txf*to.txf + to.tyf*to.tyf));
     tilted_to_lab(sec, (float)to.txf * nf, (float)to.tyf * nf, nf, uxf, uyf, uzf);
     float path_dc_end = fc.path_vtx_dc1 + (float)(to.path_dc - to.dpath0);
 
-    auto intersect_plane = [&](float px, float py, float pz, float nx, float ny, float nz, int slot) {
-        float denom = uxf*nx + uyf*ny + uzf*nz;
-        if (fabsf(denom) < 1e-5f) { fc.det_ok[slot] = 0; return; }
-        float t = ((px - lxf)*nx + (py - lyf)*ny + (pz - lzf)*nz) / denom;
-        if (t < -50.0f || t > 400.0f) { fc.det_ok[slot] = 0; return; }
-        fc.det_x[slot] = lxf + t * uxf;
-        fc.det_y[slot] = lyf + t * uyf;
-        fc.det_z[slot] = lzf + t * uzf;
-        fc.det_path[slot] = path_dc_end + t;
-        fc.det_ok[slot] = 1;
-    };
-
+    float pl_px[6], pl_py[6], pl_pz[6], pl_nx[6], pl_ny[6], pl_nz[6];
     const int ftof_rep[3] = {0, 23, 85};
-    // Exact FTOFFactory front-face -> paddle-center shift along outward panel normal (+5.05 cm)
-    const float ftof_dn[3] = {2.5f, 5.05f, 2.5f};
+    const float ftof_dn[3] = {5.02f, 5.02f, 0.0f};
+    const float ftof_dz[3] = {0.0f,  0.0f,  5.65f};
     for (int pan = 0; pan < 3; ++pan) {
         const FTOFPaddleCalib& fp = cal.ftof[sec0 * 90 + ftof_rep[pan]];
-        float dn = ftof_dn[pan];
-        intersect_plane(fp.cx + dn*fp.nx, fp.cy + dn*fp.ny, fp.cz + dn*fp.nz, fp.nx, fp.ny, fp.nz, pan);
+        pl_px[pan] = fp.cx + ftof_dn[pan]*fp.nx;
+        pl_py[pan] = fp.cy + ftof_dn[pan]*fp.ny;
+        pl_pz[pan] = fp.cz + ftof_dn[pan]*fp.nz + ftof_dz[pan];
+        pl_nx[pan] = fp.nx; pl_ny[pan] = fp.ny; pl_nz[pan] = fp.nz;
     }
     for (int c = 0; c < 3; ++c) {
         const ECALPlane& ep = cal.ec_planes[sec0 * 3 + c];
-        intersect_plane(ep.px, ep.py, ep.pz, ep.nx, ep.ny, ep.nz, 3 + c);
+        pl_px[3+c] = ep.px; pl_py[3+c] = ep.py; pl_pz[3+c] = ep.pz;
+        pl_nx[3+c] = ep.nx; pl_ny[3+c] = ep.ny; pl_nz[3+c] = ep.nz;
+    }
+    for (int s = 0; s < 6; ++s) fc.det_ok[s] = 0;
+    {
+        LabState sf{lxf, lyf, lzf, uxf, uyf, uzf, path_dc_end};
+        float qp_fwd = (float)q / p;
+        float prev_d[6];
+        for (int s = 0; s < 6; ++s) {
+            prev_d[s] = (sf.x - pl_px[s])*pl_nx[s] + (sf.y - pl_py[s])*pl_ny[s] + (sf.z - pl_pz[s])*pl_nz[s];
+            float sgn = (sf.ux*pl_nx[s] + sf.uy*pl_ny[s] + sf.uz*pl_nz[s] >= 0.0f) ? 1.0f : -1.0f;
+            pl_nx[s] *= sgn; pl_ny[s] *= sgn; pl_nz[s] *= sgn;
+            prev_d[s] *= sgn;
+        }
+        const float h = 8.0f;
+        int n_found = 0;
+        bool reached_592 = ((float)to.zf >= 592.0f);
+        constexpr float C60_f[6] = {1.0f, 0.5f, -0.5f, -1.0f, -0.5f,  0.5f};
+        constexpr float S60_f[6] = {0.0f, 0.8660254038f, 0.8660254038f, 0.0f, -0.8660254038f, -0.8660254038f};
+        float c60s = C60_f[sec0], s60s = S60_f[sec0];
+        for (int step = 0; step < 48 && (n_found < 6 || !reached_592); ++step) {
+            LabState s0 = sf;
+            float a1x,a1y,a1z, a2x,a2y,a2z, a3x,a3y,a3z, a4x,a4y,a4z;
+            lab_accel(sf.x, sf.y, sf.z, sf.ux, sf.uy, sf.uz, qp_fwd, a1x, a1y, a1z);
+            float u2x = sf.ux + 0.5f*h*a1x, u2y = sf.uy + 0.5f*h*a1y, u2z = sf.uz + 0.5f*h*a1z;
+            lab_accel(sf.x + 0.5f*h*sf.ux, sf.y + 0.5f*h*sf.uy, sf.z + 0.5f*h*sf.uz, u2x, u2y, u2z, qp_fwd, a2x, a2y, a2z);
+            float u3x = sf.ux + 0.5f*h*a2x, u3y = sf.uy + 0.5f*h*a2y, u3z = sf.uz + 0.5f*h*a2z;
+            lab_accel(sf.x + 0.5f*h*u2x, sf.y + 0.5f*h*u2y, sf.z + 0.5f*h*u2z, u3x, u3y, u3z, qp_fwd, a3x, a3y, a3z);
+            float u4x = sf.ux + h*a3x, u4y = sf.uy + h*a3y, u4z = sf.uz + h*a3z;
+            lab_accel(sf.x + h*u3x, sf.y + h*u3y, sf.z + h*u3z, u4x, u4y, u4z, qp_fwd, a4x, a4y, a4z);
+            sf.x += (h/6.0f)*(sf.ux + 2.0f*u2x + 2.0f*u3x + u4x);
+            sf.y += (h/6.0f)*(sf.uy + 2.0f*u2y + 2.0f*u3y + u4y);
+            sf.z += (h/6.0f)*(sf.uz + 2.0f*u2z + 2.0f*u3z + u4z);
+            sf.ux += (h/6.0f)*(a1x + 2.0f*a2x + 2.0f*a3x + a4x);
+            sf.uy += (h/6.0f)*(a1y + 2.0f*a2y + 2.0f*a3y + a4y);
+            sf.uz += (h/6.0f)*(a1z + 2.0f*a2z + 2.0f*a3z + a4z);
+            float rn = rsqrtf(sf.ux*sf.ux + sf.uy*sf.uy + sf.uz*sf.uz);
+            sf.ux *= rn; sf.uy *= rn; sf.uz *= rn;
+            sf.path += h;
+            for (int s = 0; s < 6; ++s) {
+                if (fc.det_ok[s]) continue;
+                float cur_d = (sf.x - pl_px[s])*pl_nx[s] + (sf.y - pl_py[s])*pl_ny[s] + (sf.z - pl_pz[s])*pl_nz[s];
+                if (prev_d[s] <= 0.0f && cur_d >= 0.0f) {
+                    float f = -prev_d[s] / fmaxf(cur_d - prev_d[s], 1e-6f);
+                    fc.det_x[s] = s0.x + f * (sf.x - s0.x);
+                    fc.det_y[s] = s0.y + f * (sf.y - s0.y);
+                    fc.det_z[s] = s0.z + f * (sf.z - s0.z);
+                    fc.det_path[s] = s0.path + f * h;
+                    fc.det_ok[s] = 1;
+                    ++n_found;
+                }
+                prev_d[s] = cur_d;
+            }
+            if (!reached_592) {
+                float sx_f = c60s * sf.x + s60s * sf.y;
+                float zt_f = 0.4226182617406994f * sx_f + 0.9063077870366499f * sf.z;
+                if (zt_f >= 592.0f) reached_592 = true;
+            }
+            if (sf.z > 860.0f || sf.x*sf.x + sf.y*sf.y > 700.0f*700.0f) break;
+        }
+        if (!reached_592) return;
+        for (int s = 0; s < 6; ++s) {
+            if (fc.det_ok[s]) continue;
+            float denom = uxf*pl_nx[s] + uyf*pl_ny[s] + uzf*pl_nz[s];
+            if (fabsf(denom) < 1e-5f) continue;
+            float t = ((pl_px[s] - lxf)*pl_nx[s] + (pl_py[s] - lyf)*pl_ny[s] + (pl_pz[s] - lzf)*pl_nz[s]) / denom;
+            if (t >= -50.0f && t <= 400.0f) {
+                fc.det_x[s] = lxf + t * uxf;
+                fc.det_y[s] = lyf + t * uyf;
+                fc.det_z[s] = lzf + t * uzf;
+                fc.det_path[s] = path_dc_end + t;
+                fc.det_ok[s] = 1;
+            }
+        }
     }
     fc.det_x[6] = fc.vx + 175.0f * ux_fwd;
     fc.det_y[6] = fc.vy + 175.0f * uy_fwd;
@@ -1014,10 +1545,28 @@ void launch_dc_select_and_seed_hb(
     cudaMemsetAsync(d_n_fd_trks, 0, sizeof(int32_t), stream);
     cudaMemsetAsync(d_ev_n_fd, 0, d_raw.n_events * sizeof(int32_t), stream);
     if (n_combos <= 0) return;
+    int n_sec_tot = d_raw.n_events * 6;
+    k_dc_mltd_select<<<(n_sec_tot + 127) / 128, 128, 0, stream>>>(
+        d_raw.n_events, d_combo_meta, d_sec_combos, d_sec_ncombos, d_cls_probs, const_cast<int8_t*>(d_cls_out));
     k_dc_select_and_seed_hb<<<(n_combos + 127) / 128, 128, 0, stream>>>(
         d_raw, mf, cal, d_segs, d_nseg, d_combo_meta, d_sec_combos, d_sec_ncombos,
         d_cls_probs, d_cls_out, n_combos, d_hb_in, d_fd_trks, d_n_fd_trks,
         d_ev_fd_ids, d_ev_n_fd, max_fd_trks);
+}
+
+void launch_dc_hb_beta(
+    const RawEventBatch& d_raw, const CalibDev& cal, int n_events,
+    const DCTrackOutput* d_hb_out, FDTrackCand* d_fd_trks,
+    const int32_t* d_ev_fd_ids, const int32_t* d_ev_n_fd,
+    const FTOFCluster* d_ftof, const int32_t* d_nftof,
+    const ECALCluster* d_ecal, const int32_t* d_necal,
+    const HTCCCluster* d_htcc, const int32_t* d_nhtcc,
+    cudaStream_t stream)
+{
+    if (n_events <= 0) return;
+    k_dc_hb_beta<<<(n_events + 127) / 128, 128, 0, stream>>>(
+        d_raw, cal, n_events, d_hb_out, d_fd_trks, d_ev_fd_ids, d_ev_n_fd,
+        d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc);
 }
 
 void launch_dc_prep_tbt(

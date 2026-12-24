@@ -7,7 +7,7 @@ JAVAC     ?= javac
 JAR       ?= jar
 AR        ?= ar
 
-GENCODE   ?= -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90
+GENCODE   ?= -gencode arch=compute_70,code=sm_70 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90
 NVCCFLAGS ?= -O3 -std=c++17 $(GENCODE) --use_fast_math
 
 COATJAVA_HOME ?= /sps/lbno/pbarham/acceptance_map_regeneration_20260814/software/coatjava-10.0.7-opt-0e55e44

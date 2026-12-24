@@ -9,7 +9,7 @@
 namespace clas12gpu {
 
 static constexpr int MAX_SEG_PER_SL    = 12;
-static constexpr int MAX_COMBO_PER_SEC = 64;
+static constexpr int MAX_COMBO_PER_SEC = 192;
 static constexpr int MAX_FD_TRK_PER_EV = 12;
 static constexpr int MAX_CD_TRK_PER_EV = 12;
 static constexpr int MAX_FTOF_CL_PER_EV = 24;
@@ -47,6 +47,7 @@ struct FDTrackCand {
     float chi2;
     int16_t ndf;
     float path_vtx_dc1;
+    float hb_beta;
     float dc_x[3], dc_y[3], dc_z[3], dc_cx[3], dc_cy[3], dc_cz[3], dc_path[3], dc_edge[3];
     float det_x[7], det_y[7], det_z[7], det_path[7];
     uint8_t det_ok[7];
@@ -119,6 +120,15 @@ void launch_dc_select_and_seed_hb(
     DCTrackInput* d_hb_in, FDTrackCand* d_fd_trks, int32_t* d_n_fd_trks,
     int32_t* d_ev_fd_ids, int32_t* d_ev_n_fd,
     int max_fd_trks, cudaStream_t stream = 0);
+
+void launch_dc_hb_beta(
+    const RawEventBatch& d_raw, const CalibDev& cal, int n_events,
+    const DCTrackOutput* d_hb_out, FDTrackCand* d_fd_trks,
+    const int32_t* d_ev_fd_ids, const int32_t* d_ev_n_fd,
+    const FTOFCluster* d_ftof, const int32_t* d_nftof,
+    const ECALCluster* d_ecal, const int32_t* d_necal,
+    const HTCCCluster* d_htcc, const int32_t* d_nhtcc,
+    cudaStream_t stream = 0);
 
 void launch_dc_prep_tbt(
     const RawEventBatch& d_raw, const MagFieldDev& mf, const CalibDev& cal,

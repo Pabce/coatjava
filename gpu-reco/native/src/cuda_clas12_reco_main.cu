@@ -192,6 +192,11 @@ int main(int argc, char** argv) {
     if (n_hb > 0) launch_dc_kf_fp32(mf.dev, zb, n_hb, d_hb_in, d_hb_out, kf_mode);
     cudaEventRecord(ev_t[4]);
 
+    launch_detectors_clustering(d_raw, calib.dev, d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc, d_ctof, d_nctof, d_cnd, d_ncnd);
+    if (n_hb > 0) {
+        launch_dc_hb_beta(d_raw, calib.dev, d_raw.n_events, d_hb_out, d_fd_trks, d_ev_fd, d_ev_nfd,
+                          d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc);
+    }
     launch_dc_prep_tbt(d_raw, mf.dev, calib.dev, n_hb, d_hb_in, d_hb_out, d_fd_trks, d_tb_in, d_tb_map, d_n_tb);
     int32_t n_tb = 0;
     cudaMemcpy(&n_tb, d_n_tb, sizeof(int32_t), cudaMemcpyDeviceToHost);
@@ -201,7 +206,6 @@ int main(int argc, char** argv) {
     if (n_tb > 0) launch_dc_swim_surfaces(mf.dev, calib.dev, n_tb, d_tb_map, d_tb_out, d_fd_trks);
     cudaEventRecord(ev_t[6]);
 
-    launch_detectors_clustering(d_raw, calib.dev, d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc, d_ctof, d_nctof, d_cnd, d_ncnd);
     launch_cvt_reconstruction(d_raw, mf.dev, calib.dev, d_cd_trks, d_n_cd);
     cudaEventRecord(ev_t[7]);
 

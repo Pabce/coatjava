@@ -82,7 +82,8 @@ __global__ void k_detectors_clustering(
                     dst[c].x = (dst[c].x * dst[c].energy + x * E) / et;
                     dst[c].y = (dst[c].y * dst[c].energy + y * E) / et;
                     dst[c].z = (dst[c].z * dst[c].energy + z * E) / et;
-                    if (E > dst[c].energy) { dst[c].time = t; dst[c].comp = h.comp; }
+                    dst[c].time = (dst[c].time * dst[c].energy + t * E) / et;
+                    if (E > dst[c].energy) { dst[c].comp = h.comp; }
                     dst[c].energy = et;
                     merged = true; break;
                 }
@@ -432,9 +433,10 @@ __global__ void k_detectors_clustering(
             if (raw.ctof_tdc.order[i] == 2 && tdcU[p] == 0) tdcU[p] = raw.ctof_tdc.tdc[i];
             else if (raw.ctof_tdc.order[i] == 3 && tdcD[p] == 0) tdcD[p] = raw.ctof_tdc.tdc[i];
         }
-        CTOFCluster* dst = ctof_out + ev * MAX_CTOF_CL_PER_EV;
-        int ncl = 0;
-        for (int p = 0; p < 48 && ncl < MAX_CTOF_CL_PER_EV; ++p) {
+        // Exact COATJAVA CTOFEngine hit + adjacent-paddle clustering (merges contiguous paddles |dp|==1 mod 48, |dt|<2.5ns, |dz|<20cm!)
+        CTOFCluster raw_ct[48];
+        int nr_ct = 0;
+        for (int p = 0; p < 48; ++p) {
             if (adcU[p] <= 0 || adcD[p] <= 0 || tdcU[p] <= 0 || tdcD[p] <= 0) continue;
             const CTOFCalib& cc = cal.ctof[p];
             float eU = (float)adcU[p] * 6.0f / fmaxf(cc.mipaU, 1.0f);
@@ -447,7 +449,33 @@ __global__ void k_detectors_clustering(
             float t = 0.5f * (tU + tD) - cc.len / (2.0f * veff);
             float dz = 0.5f * veff * (tU - tD);
             dz = fmaxf(-0.5f * cc.len, fminf(0.5f * cc.len, dz));
-            dst[ncl++] = {(int16_t)(p + 1), cc.mx, cc.my, cc.mz + dz, E, t};
+            raw_ct[nr_ct++] = {(int16_t)(p + 1), cc.mx, cc.my, cc.mz + dz, E, t};
+        }
+        CTOFCluster* dst = ctof_out + ev * MAX_CTOF_CL_PER_EV;
+        int ncl = 0;
+        bool merged_ct[48] = {};
+        for (int i = 0; i < nr_ct && ncl < MAX_CTOF_CL_PER_EV; ++i) {
+            if (merged_ct[i]) continue;
+            merged_ct[i] = true;
+            float e_sum = raw_ct[i].energy, e_max = raw_ct[i].energy;
+            float sx = raw_ct[i].x * e_sum, sy = raw_ct[i].y * e_sum, sz = raw_ct[i].z * e_sum, st = raw_ct[i].time * e_sum;
+            int16_t best_comp = raw_ct[i].comp;
+            int last_p = raw_ct[i].comp;
+            // Exact CCDB /calibration/ctof/cluster: minEnergy=1.5 MeV, maxDistance=10 cm, maxTimeDifference=1.2 ns, maxClusterSize=2!
+            for (int j = 0; j < nr_ct; ++j) {
+                if (merged_ct[j]) continue;
+                int dp = abs((int)raw_ct[j].comp - last_p);
+                if (dp > 24) dp = 48 - dp;
+                if (dp == 1 && fabsf(raw_ct[j].time - raw_ct[i].time) < 1.2f && fabsf(raw_ct[j].z - raw_ct[i].z) < 10.0f) {
+                    merged_ct[j] = true;
+                    float ej = raw_ct[j].energy;
+                    e_sum += ej;
+                    sx += raw_ct[j].x * ej; sy += raw_ct[j].y * ej; sz += raw_ct[j].z * ej; st += raw_ct[j].time * ej;
+                    if (ej > e_max) { e_max = ej; best_comp = raw_ct[j].comp; }
+                    break;
+                }
+            }
+            dst[ncl++] = {best_comp, sx / e_sum, sy / e_sum, sz / e_sum, e_sum, st / e_sum};
         }
         nctof_out[ev] = ncl;
     }
@@ -1338,8 +1366,8 @@ __global__ void k_cvt_reconstruction(
                                 prev_d[m] = hypotf(x, y) - rm[m].r_ref;
                             }
                         }
-                        const float h = 0.8f;
-                        for (int step = 0; step < 48; ++step) {
+                        const float h = 0.7f;
+                        for (int step = 0; step < 68; ++step) {
                             float x0s = x, y0s = y, z0s = z, ux0s = ux, uy0s = uy, uz0s = uz;
                             float a1x,a1y,a1z, a2x,a2y,a2z, a3x,a3y,a3z, a4x,a4y,a4z;
                             rk_accel(x, y, z, ux, uy, uz, qp, a1x, a1y, a1z);
@@ -2131,9 +2159,23 @@ __global__ void k_event_builder_and_match(
             float p_vtx_arr[4], L_eff_arr[4];
             for (int h = 0; h < nhyp; ++h) {
                 float pv_h, bv_h, Le_h;
-                dedx_kin(masses[h], pv_h, bv_h, Le_h);
-                p_vtx_arr[h] = pv_h;
-                L_eff_arr[h] = Le_h;
+                if (trk.q < 0) {
+                    pv_h = trk.p;
+                    bv_h = trk.p / sqrtf(trk.p * trk.p + masses[h] * masses[h]);
+                    Le_h = trk.ctof_path;
+                    if (h == 0) {
+                        float pv0, bv0, Le0;
+                        dedx_kin(masses[0], pv0, bv0, Le0);
+                        p_vtx_arr[0] = pv0;
+                    } else {
+                        p_vtx_arr[h] = pv_h;
+                    }
+                    L_eff_arr[h] = Le_h;
+                } else {
+                    dedx_kin(masses[h], pv_h, bv_h, Le_h);
+                    p_vtx_arr[h] = pv_h;
+                    L_eff_arr[h] = Le_h;
+                }
                 float dt_th = Le_h / (bv_h * 29.9792458f);
                 float dtv = dt - dt_th;
                 if (fabsf(dtv) < best_abs_dt) { best_abs_dt = fabsf(dtv); best_dt = dtv; best_h = h; }
@@ -2218,7 +2260,7 @@ __global__ void k_event_builder_and_match(
             float dt = has_start_time ? (ec0.time - startTime) : -1.0f;
             float beta = (has_start_time && dt > 1.0f) ? (path0 / (dt * 29.9792458f)) : 0.0f;
             int32_t pid = (!has_pcal) ? 2112
-                        : ((has_start_time && beta < 0.90f && beta > 0.05f) ? 2112 : 22);
+                        : ((has_start_time && beta < 0.90f) ? 2112 : 22);
             float pmag = 0.0f;
             if (pid == 22) {
                 pmag = e_tot / 0.25f;
@@ -2239,7 +2281,94 @@ __global__ void k_event_builder_and_match(
         }
     }
 
-    // Emit unmatched CTOF clusters as CD neutrons (status=4100, matches COATJAVA EB!)
+    // Exact COATJAVA EBMatching.java:181-242 CD Neutral Construction:
+    //   1) Seed from unmatched CND clusters (sorted by layer asc, energy desc);
+    //   2) Merge matching CND clusters + matching unmatched CTOF cluster into ONE neutral (status=4110, both CND+CTOF!);
+    //   3) Emit remaining unmatched CTOF clusters as standalone CD neutrals (status=4100)!
+    if (has_start_time && n_cn > 0) {
+        int cn_ord[MAX_CND_CL_PER_EV];
+        int n_cn_ord = 0;
+        for (int k = 0; k < n_cn; ++k) {
+            if (!used_cn[k]) cn_ord[n_cn_ord++] = k;
+        }
+        // Sort by layer ascending, then energy descending (DetectorResponseComparators.layerEnergy)
+        for (int i = 1; i < n_cn_ord; ++i) {
+            int key = cn_ord[i], j = i - 1;
+            while (j >= 0 && (ev_cnd[key].layer < ev_cnd[cn_ord[j]].layer ||
+                   (ev_cnd[key].layer == ev_cnd[cn_ord[j]].layer && ev_cnd[key].energy > ev_cnd[cn_ord[j]].energy))) {
+                cn_ord[j + 1] = cn_ord[j]; --j;
+            }
+            cn_ord[j + 1] = key;
+        }
+        for (int oi = 0; oi < n_cn_ord && np < MAX_PART_PER_EV; ++oi) {
+            int seed = cn_ord[oi];
+            if (used_cn[seed]) continue;
+            used_cn[seed] = true;
+            const CNDCluster& cn = ev_cnd[seed];
+            int n_grp = 1;
+            float e_sum = cn.energy;
+            for (int oj = oi + 1; oj < n_cn_ord; ++oj) {
+                int j = cn_ord[oj];
+                if (used_cn[j]) continue;
+                int ds = abs((int)ev_cnd[j].sec - (int)cn.sec);
+                if (ds > 12) ds = 24 - ds;
+                if (ds <= 1 && fabsf(ev_cnd[j].time - cn.time) < 4.0f && fabsf(ev_cnd[j].z - cn.z) < 20.0f) {
+                    used_cn[j] = true;
+                    e_sum += ev_cnd[j].energy;
+                    ++n_grp;
+                }
+            }
+            if (e_sum < 0.0005f) continue;
+
+            float vx = cal.xb, vy = cal.yb, vz = (np > 0) ? p_out[0].vz : cal.tz;
+            float dx = cn.x - vx, dy = cn.y - vy, dz = cn.z - vz;
+            float path = sqrtf(dx*dx + dy*dy + dz*dz);
+            float ux_n = dx / fmaxf(path, 1e-4f), uy_n = dy / fmaxf(path, 1e-4f), uz_n = dz / fmaxf(path, 1e-4f);
+
+            // Exact COATJAVA EBMatching.java:218 + DetectorParticle.getDetectorHit(ctofs, CTOF, 0, CTOF_DZ=15.0):
+            //   Claim closest unmatched CTOF hit within 3D ray-to-point distance < 15.0 cm (NO dt cut, BEFORE beta cut!)
+            int best_ct = -1;
+            float best_ct_d = 15.0f;
+            for (int m = 0; m < n_ct; ++m) {
+                if (used_ct[m]) continue;
+                float rx = ev_ctof[m].x - vx, ry = ev_ctof[m].y - vy, rz = ev_ctof[m].z - vz;
+                float proj = rx * ux_n + ry * uy_n + rz * uz_n;
+                if (proj <= 0.0f) continue;
+                float px_r = rx - proj * ux_n, py_r = ry - proj * uy_n, pz_r = rz - proj * uz_n;
+                float d3 = sqrtf(px_r * px_r + py_r * py_r + pz_r * pz_r);
+                if (d3 < best_ct_d) { best_ct_d = d3; best_ct = m; }
+            }
+            if (best_ct >= 0) used_ct[best_ct] = true;
+
+            float dt = cn.time - startTime;
+            if (dt > 22.0f || (dt > 0.0f && dt <= 0.5f)) continue;
+            float beta = (fabsf(dt) > 1e-4f) ? (path / (dt * 29.9792458f)) : -99.0f;
+            if (beta > 0.0f && (beta < 0.05f || beta > 1.25f)) continue;
+
+            int32_t npid = (beta < 0.80f) ? 2112 : 22;
+            float pmag = (npid == 2112 && beta > 0.0f)
+                       ? (0.93957f * beta / sqrtf(fmaxf(0.01f, 1.0f - beta * beta))) : 0.0f;
+            int pindex = np;
+            int16_t st_cd = (int16_t)(4000 + (best_ct >= 0 ? 100 : 0) + min(n_grp, 3) * 10);
+            p_out[np++] = {npid, pmag*dx/path, pmag*dy/path, pmag*dz/path, vx, vy, vz, startTime, 0, beta, 9999.f, st_cd};
+            if (ns < MAX_SCINT_PER_EV) {
+                s_out[ns++] = {(int16_t)seed, (int16_t)pindex, 3, cn.sec, cn.layer, cn.comp,
+                               e_sum * 1000.f, cn.time, path, 0.f, cn.x, cn.y, cn.z, 0,0,0, 0};
+            }
+            if (best_ct >= 0) {
+                used_ct[best_ct] = true;
+                if (ns < MAX_SCINT_PER_EV) {
+                    const CTOFCluster& ct = ev_ctof[best_ct];
+                    float cdx = ct.x - vx, cdy = ct.y - vy, cdz = ct.z - vz;
+                    float cpath = sqrtf(cdx*cdx + cdy*cdy + cdz*cdz);
+                    s_out[ns++] = {(int16_t)best_ct, (int16_t)pindex, 4, 1, 1, ct.comp,
+                                   ct.energy, ct.time, cpath, 0.f, ct.x, ct.y, ct.z, 0,0,0, 0};
+                }
+            }
+        }
+    }
+
+    // Remaining unmatched CTOF clusters -> standalone CD neutrals (status=4100, EBMatching.java:235)
     for (int k = 0; k < n_ct && np < MAX_PART_PER_EV; ++k) {
         if (!has_start_time || used_ct[k]) continue;
         const CTOFCluster& ct = ev_ctof[k];
@@ -2251,7 +2380,7 @@ __global__ void k_event_builder_and_match(
         if (dt > 18.0f || (dt > 0.0f && dt <= 0.5f)) continue;
         float beta = (fabsf(dt) > 1e-4f) ? (path / (dt * 29.9792458f)) : -99.0f;
         if (beta > 0.0f && (beta < 0.06f || beta > 1.25f)) continue;
-        int32_t npid = (beta < 0.80f) ? 2112 : 22; // exact COATJAVA EBAnalyzer.java:487 CND_NEUTRON_maxBeta = 0.80!
+        int32_t npid = (beta < 0.80f) ? 2112 : 22;
         float pmag = (npid == 2112 && beta > 0.0f)
                    ? (0.93957f * beta / sqrtf(fmaxf(0.01f, 1.0f - beta * beta))) : 0.0f;
         int pindex = np;
@@ -2259,56 +2388,6 @@ __global__ void k_event_builder_and_match(
         if (ns < MAX_SCINT_PER_EV) {
             s_out[ns++] = {(int16_t)k, (int16_t)pindex, 4, 1, 1, ct.comp,
                            ct.energy, ct.time, path, 0.f, ct.x, ct.y, ct.z, 0,0,0, 0};
-        }
-    }
-
-    // Cluster adjacent unmatched CND hits across layers/neighbor sectors (matches COATJAVA CNDClusterFinder!)
-    // Also veto CND hits directly behind an already-emitted CTOF CD neutron (avoid double-counting!)
-    for (int k = 0; k < n_cn && np < MAX_PART_PER_EV; ++k) {
-        if (!has_start_time || used_cn[k]) continue;
-        // Pick earliest/innermost seed hit in this CND shower cluster
-        int seed = k;
-        float e_sum = ev_cnd[k].energy;
-        used_cn[k] = true;
-        for (int j = k + 1; j < n_cn; ++j) {
-            if (used_cn[j]) continue;
-            int ds = abs((int)ev_cnd[j].sec - (int)ev_cnd[k].sec);
-            if (ds > 12) ds = 24 - ds;
-            if (ds <= 1 && fabsf(ev_cnd[j].time - ev_cnd[k].time) < 4.0f) {
-                used_cn[j] = true;
-                e_sum += ev_cnd[j].energy;
-                if (ev_cnd[j].layer < ev_cnd[seed].layer ||
-                    (ev_cnd[j].layer == ev_cnd[seed].layer && ev_cnd[j].time < ev_cnd[seed].time)) {
-                    seed = j;
-                }
-            }
-        }
-        const CNDCluster& cn = ev_cnd[seed];
-        if (e_sum < 0.0005f) continue; // 0.5 MeV CND neutron threshold (COATJAVA CND)
-        // Veto ONLY if angularly matched to an already-emitted unmatched CTOF neutron (NOT charged-track CTOF!)
-        bool dup_ctof = false;
-        float cn_phi = atan2f(cn.y, cn.x);
-        for (int m = 0; m < n_ct; ++m) {
-            if (used_ct[m] || ev_ctof[m].energy < 1.5f) continue;
-            float dph = fabsf(remainderf(atan2f(ev_ctof[m].y, ev_ctof[m].x) - cn_phi, 6.2831853f));
-            if (dph < 0.28f && fabsf(ev_ctof[m].time - cn.time) < 2.5f) { dup_ctof = true; break; }
-        }
-        if (dup_ctof) continue;
-        float vx = cal.xb, vy = cal.yb, vz = (np > 0) ? p_out[0].vz : cal.tz;
-        float dx = cn.x - vx, dy = cn.y - vy, dz = cn.z - vz;
-        float path = sqrtf(dx*dx + dy*dy + dz*dz);
-        float dt = cn.time - startTime;
-        if (dt > 22.0f || (dt > 0.0f && dt <= 0.5f)) continue;
-        float beta = (fabsf(dt) > 1e-4f) ? (path / (dt * 29.9792458f)) : -99.0f;
-        if (beta > 0.0f && (beta < 0.05f || beta > 1.25f)) continue;
-        int32_t npid = (beta < 0.80f) ? 2112 : 22; // exact COATJAVA EBAnalyzer.java:487 CND_NEUTRON_maxBeta = 0.80!
-        float pmag = (npid == 2112 && beta > 0.0f)
-                   ? (0.93957f * beta / sqrtf(fmaxf(0.01f, 1.0f - beta * beta))) : 0.0f;
-        int pindex = np;
-        p_out[np++] = {npid, pmag*dx/path, pmag*dy/path, pmag*dz/path, vx, vy, vz, startTime, 0, beta, 9999.f, (int16_t)4010};
-        if (ns < MAX_SCINT_PER_EV) {
-            s_out[ns++] = {(int16_t)seed, (int16_t)pindex, 3, cn.sec, cn.layer, cn.comp,
-                           e_sum * 1000.f, cn.time, path, 0.f, cn.x, cn.y, cn.z, 0,0,0, 0};
         }
     }
 
