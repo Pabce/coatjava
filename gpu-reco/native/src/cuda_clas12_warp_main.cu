@@ -97,6 +97,90 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Usage: cuda-clas12-warp <in.lund> <out.recon.hipo|NONE> [max_events=-1] [seed=42] [kf_mode=2] [repeat_batches=1] [mc_cap=10] [n_gpus=1]\n");
         return 2;
     }
+    if (std::string(argv[1]) == "--shards") {
+        // Persistent-GPU multi-shard production mode: init Sim + Reco ONCE, stream shards lo..hi zero-copy in VRAM!
+        // Usage: cuda-clas12-warp --shards <lund_fmt> <out_fmt> <lo> <hi> [seed_base=100000] [kf_mode=2] [mc_cap=0]
+        if (argc < 6) {
+            std::fprintf(stderr, "Usage: cuda-clas12-warp --shards <lund_fmt> <out_fmt> <lo> <hi> [seed_base=100000] [kf_mode=2] [mc_cap=0]\n");
+            return 2;
+        }
+        std::string lund_fmt = argv[2];
+        std::string out_fmt  = argv[3];
+        int lo = std::atoi(argv[4]);
+        int hi = std::atoi(argv[5]);
+        uint64_t seed_base = (argc >= 7) ? std::strtoull(argv[6], nullptr, 10) : 100000ULL;
+        int kf_mode        = (argc >= 8) ? std::atoi(argv[7]) : 2;
+        int mc_cap         = (argc >= 9) ? std::atoi(argv[8]) : 0;
+
+        const std::string sim_data  = "/sps/lbno/pbarham/warp_speed_20261222/gpu-detsim/data";
+        const std::string reco_data = "/sps/lbno/pbarham/warp_speed_20261222/gpu-reco/data";
+        const std::string mf_dir    = "/sps/lbno/pbarham/acceptance_map_regeneration_20260814/software/coatjava-10.0.7-opt-0e55e44/etc/data/magfield";
+
+        cudaDeviceProp prop{};
+        cudaGetDeviceProperties(&prop, 0);
+        auto t_i0 = std::chrono::steady_clock::now();
+        Clas12GpuSimulator sim;
+        if (!sim.init(sim_data, mf_dir, 0, 10000)) { std::fprintf(stderr, "Sim init failed!\n"); return 1; }
+        Clas12GpuRecoEngine reco;
+        if (!reco.init(reco_data, mf_dir, 0, 10000, kf_mode)) { std::fprintf(stderr, "Reco init failed!\n"); return 1; }
+        auto t_i1 = std::chrono::steady_clock::now();
+        double init_ms = std::chrono::duration<double, std::milli>(t_i1 - t_i0).count();
+
+        RawEventBatch d_raw{}; SimTimings sim_t{}; RecoBatchTimings reco_t{}; HostRecoStorage h_out;
+        double tot_lund = 0, tot_h2d = 0, tot_sim = 0, tot_reco = 0, tot_d2h = 0, tot_write = 0;
+        long tot_ev = 0;
+        auto t_wall0 = std::chrono::steady_clock::now();
+        for (int sid = lo; sid <= hi; ++sid) {
+            char lp[1024], op[1024];
+            std::snprintf(lp, sizeof(lp), lund_fmt.c_str(), sid);
+            std::snprintf(op, sizeof(op), out_fmt.c_str(), sid);
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<LundEvent> lunds = read_lund_inline(lp, -1);
+            int nEv = (int)lunds.size();
+            HostRawBatch h_mc_hdr;
+            build_host_mc_header(lunds, nEv, h_mc_hdr, mc_cap);
+            auto t1 = std::chrono::steady_clock::now();
+            sim.simulateBatchToDevice(lunds.data(), nEv, seed_base + (uint64_t)sid, d_raw, &sim_t, false);
+            if (!reco.reconstructDeviceBatch(d_raw, h_out, &reco_t)) {
+                std::fprintf(stderr, "reconstructDeviceBatch failed on shard %d!\n", sid); return 1;
+            }
+            auto t2 = std::chrono::steady_clock::now();
+            if (out_fmt != "NONE") {
+                write_reconhipo_from_batch(op, h_mc_hdr, h_out.view);
+            }
+            auto t3 = std::chrono::steady_clock::now();
+            tot_lund  += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            tot_h2d   += sim_t.h2d_ms;
+            tot_sim   += sim_t.gpu_only_ms;
+            tot_reco  += reco_t.gpu_only_ms;
+            tot_d2h   += reco_t.d2h_ms;
+            tot_write += std::chrono::duration<double, std::milli>(t3 - t2).count();
+            tot_ev    += nEv;
+            if (sid == lo || sid == hi || ((sid - lo + 1) % 10 == 0)) {
+                std::printf("  [shard %d] nEv=%d | Sim=%.1fms (%.0f ev/s) + Reco=%.1fms (%.0f ev/s) = %.1fms (%.0f ev/s GPU-only)\n",
+                            sid, nEv, sim_t.gpu_only_ms, nEv/(sim_t.gpu_only_ms*1e-3),
+                            reco_t.gpu_only_ms, nEv/(reco_t.gpu_only_ms*1e-3),
+                            sim_t.gpu_only_ms + reco_t.gpu_only_ms, nEv/((sim_t.gpu_only_ms + reco_t.gpu_only_ms)*1e-3));
+                std::fflush(stdout);
+            }
+        }
+        auto t_wall1 = std::chrono::steady_clock::now();
+        double wall_ms = std::chrono::duration<double, std::milli>(t_wall1 - t_wall0).count();
+        size_t fb = 0, tb = 0; cudaMemGetInfo(&fb, &tb);
+        double vram_mb = (double)(tb - fb) / (1024.0 * 1024.0);
+        double tot_gpu = tot_sim + tot_reco;
+        std::printf("\n================================================================================\n");
+        std::printf("[CUDA-CLAS12-WARP v4.2 ZERO-COPY VRAM] 1x %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
+        std::printf("  Shards %d..%d: %ld events | Init=%.1fms | Peak VRAM=%.0f MB\n", lo, hi, tot_ev, init_ms, vram_mb);
+        std::printf("  Sim=%.1fms (%.0f ev/s) | Reco=%.1fms (%.0f ev/s) | Combined GPU-ONLY=%.1fms (%.0f ev/s, %.4f ms/ev)\n",
+                    tot_sim, tot_ev/(tot_sim*1e-3), tot_reco, tot_ev/(tot_reco*1e-3),
+                    tot_gpu, tot_ev/(tot_gpu*1e-3), tot_gpu/tot_ev);
+        std::printf("  Wall E2E (LUND=%.1fms + H2D=%.1fms + GPU=%.1fms + D2H=%.1fms + HIPO4=%.1fms): %.1fms (%.0f ev/s, %.4f ms/ev)\n",
+                    tot_lund, tot_h2d, tot_gpu, tot_d2h, tot_write, wall_ms, tot_ev/(wall_ms*1e-3), wall_ms/tot_ev);
+        std::printf("================================================================================\n");
+        return 0;
+    }
+
     std::string lund_path = argv[1];
     std::string out_path  = argv[2];
     int max_ev    = (argc >= 4) ? std::atoi(argv[3]) : -1;
@@ -183,7 +267,7 @@ int main(int argc, char** argv) {
         double gpu_ev_s = nEv / (avg_gpu * 1e-3);
         double e2e_ev_s = nEv / (e2e_batch_ms * 1e-3);
         std::printf("\n================================================================================\n");
-        std::printf("[CUDA-CLAS12-WARP v3.0 ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
+        std::printf("[CUDA-CLAS12-WARP v4.2 ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
                     prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0*1024.0*1024.0));
         std::printf("  Batch: %d ev x %d = %d total events | Init=%.1fms | Peak VRAM=%.0f MB\n",
                     nEv, repeats, nEv * repeats, init_ms, vram_mb);
@@ -281,7 +365,7 @@ int main(int argc, char** argv) {
     double wall_e2e_ms = wall_run_ms + lund_ms;
     double wall_ev_s = total_ev / (wall_e2e_ms * 1e-3);
     std::printf("\n================================================================================\n");
-    std::printf("[CUDA-CLAS12-WARP v3.0 MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
+    std::printf("[CUDA-CLAS12-WARP v4.2 MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
                 n_gpus, prop.name, prop.major, prop.minor);
     std::printf("  Total: %ld events (%d GPUs x %d ev x %d batches) | Init+Warmup=%.1fms | Peak VRAM/GPU=%.0f MB\n",
                 total_ev, n_gpus, nEv, repeats, wall_init_ms, max_vram);

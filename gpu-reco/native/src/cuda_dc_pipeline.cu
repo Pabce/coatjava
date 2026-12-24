@@ -1038,7 +1038,7 @@ __global__ void k_dc_prep_tbt(
     const FDTrackCand& fc = fd_trks[i];
     int sec0 = fc.sec - 1;
     // Exact 2*wpdist (cm) for SL 1..6 (matching COATJAVA Constants.wpdist)
-    const float cell_sz[6] = {0.7722f, 0.7880f, 1.2614f, 1.3262f, 1.8424f, 1.9194f};
+    const float cell_sz[6] = {0.772320f, 0.808440f, 1.243812f, 1.317194f, 1.870280f, 1.955964f};
 
     float beta_hb = fmaxf(0.15f, fminf(1.0f, fc.hb_beta));
     in.is_tbt = 1;

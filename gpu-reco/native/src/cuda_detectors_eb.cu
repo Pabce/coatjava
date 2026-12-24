@@ -450,7 +450,7 @@ __global__ void k_detectors_clustering(
             float t = 0.5f * (tU + tD) - cc.len / (2.0f * veff);
             float dz = 0.5f * veff * (tU - tD);
             dz = fmaxf(-0.5f * cc.len, fminf(0.5f * cc.len, dz));
-            raw_ct[nr_ct++] = {(int16_t)(p + 1), cc.mx, cc.my, cc.mz + dz, E, t};
+            raw_ct[nr_ct++] = {(int16_t)(p + 1), cc.mx, cc.my, cc.mz + cal.tz + dz, E, t};
         }
         CTOFCluster* dst = ctof_out + ev * MAX_CTOF_CL_PER_EV;
         int ncl = 0;
@@ -459,10 +459,10 @@ __global__ void k_detectors_clustering(
             if (merged_ct[i]) continue;
             merged_ct[i] = true;
             float e_sum = raw_ct[i].energy, e_max = raw_ct[i].energy;
-            float sx = raw_ct[i].x * e_sum, sy = raw_ct[i].y * e_sum, sz = raw_ct[i].z * e_sum, st = raw_ct[i].time * e_sum;
+            float bx = raw_ct[i].x, by = raw_ct[i].y, bz = raw_ct[i].z, bt = raw_ct[i].time;
             int16_t best_comp = raw_ct[i].comp;
             int last_p = raw_ct[i].comp;
-            // Exact CCDB /calibration/ctof/cluster: minEnergy=1.5 MeV, maxDistance=10 cm, maxTimeDifference=1.2 ns, maxClusterSize=2!
+            // Exact COATJAVA CTOF ClusterFinder: sum energy, keep max-energy paddle (comp, x, y, z, time)!
             for (int j = 0; j < nr_ct; ++j) {
                 if (merged_ct[j]) continue;
                 int dp = abs((int)raw_ct[j].comp - last_p);
@@ -471,12 +471,11 @@ __global__ void k_detectors_clustering(
                     merged_ct[j] = true;
                     float ej = raw_ct[j].energy;
                     e_sum += ej;
-                    sx += raw_ct[j].x * ej; sy += raw_ct[j].y * ej; sz += raw_ct[j].z * ej; st += raw_ct[j].time * ej;
-                    if (ej > e_max) { e_max = ej; best_comp = raw_ct[j].comp; }
+                    if (ej > e_max) { e_max = ej; best_comp = raw_ct[j].comp; bx = raw_ct[j].x; by = raw_ct[j].y; bz = raw_ct[j].z; bt = raw_ct[j].time; }
                     break;
                 }
             }
-            dst[ncl++] = {best_comp, sx / e_sum, sy / e_sum, sz / e_sum, e_sum, st / e_sum};
+            dst[ncl++] = {best_comp, bx, by, bz, e_sum, bt};
         }
         nctof_out[ev] = ncl;
     }
@@ -1274,9 +1273,8 @@ __global__ void k_cvt_reconstruction(
         {
             float p_z2 = fmaxf(0.20f, pT * sqrtf(1.0f + tanL * tanL));
             float bp_z2 = (p_z2 * p_z2) / sqrtf(p_z2 * p_z2 + 0.93827f * 0.93827f);
-            float sig_m2 = 0.0220f / fmaxf(0.10f, bp_z2);
-            float wb2 = 1.0f / (0.035f * 0.035f + sig_m2 * sig_m2);
             float ws2 = 1.0f / (0.450f * 0.450f);
+            float sec_z2 = sqrtf(1.0f + 0.5f * tanL * tanL);
             float Sw2 = 0.f, Ss2 = 0.f, Sz2 = 0.f, Sss2 = 0.f, Ssz2 = 0.f;
             int nz2 = 0;
             for (int c = 0; c < n_zc; ++c) {
@@ -1286,7 +1284,13 @@ __global__ void k_cvt_reconstruction(
                 if (r_z < tol) {
                     float ex = fmaxf(0.0f, r_z - 0.16f);
                     float hb = z_is_bmt[c] ? (1.0f / (1.0f + (ex / 0.10f) * (ex / 0.10f))) : 1.0f;
-                    float w = (z_is_bmt[c] ? wb2 : ws2) * hb;
+                    float wb2_c = ws2;
+                    if (z_is_bmt[c]) {
+                        float lever = fmaxf(0.55f, (z_r[c] - 9.0f) / 10.0f);
+                        float sig_m2 = 0.024f * lever * sec_z2 / fmaxf(0.10f, bp_z2);
+                        wb2_c = 1.0f / (0.035f * 0.035f + sig_m2 * sig_m2);
+                    }
+                    float w = wb2_c * hb;
                     Sw2 += w; Ss2 += w*sc; Sz2 += w*z_v[c]; Sss2 += w*sc*sc; Ssz2 += w*sc*z_v[c];
                     ++nz2;
                 }
@@ -1303,7 +1307,7 @@ __global__ void k_cvt_reconstruction(
         // Simultaneously fits ALL 6 BST stereo wafers + 3 BMT-Z + 3 BMT-C cylinders in exact 3D solenoid (Bx,By,Bz) fringe field!
         {
             float p_pre = pT * sqrtf(1.0f + tanL * tanL);
-            if (p_pre >= 0.65f && p_pre < 6.0f && fabsf(Bz_T) > 1.0f) {
+            if (p_pre >= 0.52f && p_pre < 6.0f && fabsf(Bz_T) > 1.0f) {
                 struct RKMeas {
                     uint8_t is_bmt; // 0=BST wafer, 1=BMT-Z cylinder, 2=BMT-C cylinder
                     int8_t  lay;    // BST lay 0..5, or BMT bl_idx
@@ -1515,7 +1519,7 @@ __global__ void k_cvt_reconstruction(
                             } else {
                                 float sd_c = 0.035f * fabsf(tL_rk);
                                 sdet = fmaxf(0.022f, sqrtf(rm[m].x0 * rm[m].x0 + sd_c * sd_c));
-                                smcs = 0.015f * (rm[m].r_ref / 16.0f) * inv_bp * sqrtf(1.0f + 0.5f * tL_rk * tL_rk);
+                                smcs = (0.014f + 0.012f * fmaxf(0.0f, inv_bp - 1.35f)) * (rm[m].r_ref / 16.0f) * inv_bp * sqrtf(1.0f + 0.5f * tL_rk * tL_rk);
                                 rhub = 0.24f;
                             }
                             double w_base = 1.0 / (double)(sdet * sdet + smcs * smcs);
@@ -1575,7 +1579,7 @@ __global__ void k_cvt_reconstruction(
                         if (fabs(dx5[1]) < 5e-4 && fabs(dx5[0]) < 2e-4 && fabs(dx5[3]) < 5e-4 && fabs(dx5[4]) < 2e-4) break;
                     }
                     float pT_rk = 1.0f / fabsf(kap_rk);
-                    if (pT_rk >= 0.18f && pT_rk <= 4.5f && fabsf(pT_rk - pT) < 0.35f * pT) {
+                    if (p_pre >= 0.65f && pT_rk >= 0.18f && pT_rk <= 4.5f && fabsf(pT_rk - pT) < 0.35f * pT) {
                         pT = pT_rk;
                         phi0 = ph_rk;
                         Rc = pT / (0.00299792458f * fabsf(Bz_T));
@@ -2187,7 +2191,7 @@ __global__ void k_event_builder_and_match(
             float c_phi = atan2f(ev_ctof[k].y, ev_ctof[k].x);
             float dphi = fabsf(remainderf(c_phi - trk_phi, 6.2831853f));
             float dz = fabsf(ev_ctof[k].z - trk.ctof_z);
-            if (dphi > 0.20f || dz > 14.5f) continue;
+            if (dphi > 0.22f || dz > 18.0f) continue;
             float sc = dphi * 26.6f + 0.15f * dz;
             if (sc < best_sc) { best_sc = sc; best_ct = k; }
         }
