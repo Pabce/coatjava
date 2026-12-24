@@ -1273,7 +1273,7 @@ __global__ void k_cvt_reconstruction(
         {
             float p_z2 = fmaxf(0.20f, pT * sqrtf(1.0f + tanL * tanL));
             float bp_z2 = (p_z2 * p_z2) / sqrtf(p_z2 * p_z2 + 0.93827f * 0.93827f);
-            float ws2 = 1.0f / (0.450f * 0.450f);
+            float ws2 = 1.0f / (0.370f * 0.370f);
             float sec_z2 = sqrtf(1.0f + 0.5f * tanL * tanL);
             float Sw2 = 0.f, Ss2 = 0.f, Sz2 = 0.f, Sss2 = 0.f, Ssz2 = 0.f;
             int nz2 = 0;
@@ -1485,7 +1485,7 @@ __global__ void k_cvt_reconstruction(
                     float z0_rk = z0, tL_rk = tanL;
                     float bp_rk = (p_pre * p_pre) / sqrtf(p_pre * p_pre + 0.93827f * 0.93827f);
                     float inv_bp = 1.0f / fmaxf(bp_rk, 0.25f);
-                    double w_d0 = 1.0 / (0.030 * 0.030);
+                    double w_d0 = 1.0 / (0.046 * 0.046);
                     for (int it = 0; it < 4; ++it) {
                         float r0[12], r1[12], r2[12], r3[12], r4[12], r5[12];
                         uint8_t ok0[12], ok1[12], ok2[12], ok3[12], ok4[12], ok5[12];
@@ -1509,17 +1509,17 @@ __global__ void k_cvt_reconstruction(
                             if (fabsf(r0[m]) > rcut) continue;
                             float sdet, smcs, rhub;
                             if (rm[m].is_bmt == 0) {
-                                sdet = 0.0080f; // exact v4.0 80 um BST effective strip error!
+                                sdet = 0.0080f; // exact 80 um BST effective strip error
                                 smcs = 0.008f * (rm[m].r_ref / 10.0f) * inv_bp;
-                                rhub = 0.10f;
+                                rhub = 0.12f;
                             } else if (rm[m].is_bmt == 1) {
                                 sdet = 0.015f;
                                 smcs = 0.012f * (rm[m].r_ref / 16.0f) * inv_bp;
-                                rhub = 0.10f;
+                                rhub = 0.12f;
                             } else {
                                 float sd_c = 0.035f * fabsf(tL_rk);
                                 sdet = fmaxf(0.022f, sqrtf(rm[m].x0 * rm[m].x0 + sd_c * sd_c));
-                                smcs = (0.014f + 0.012f * fmaxf(0.0f, inv_bp - 1.35f)) * (rm[m].r_ref / 16.0f) * inv_bp * sqrtf(1.0f + 0.5f * tL_rk * tL_rk);
+                                smcs = (0.014f + 0.020f * fmaxf(0.0f, inv_bp - 1.25f)) * (rm[m].r_ref / 16.0f) * inv_bp * sqrtf(1.0f + 0.5f * tL_rk * tL_rk);
                                 rhub = 0.24f;
                             }
                             double w_base = 1.0 / (double)(sdet * sdet + smcs * smcs);
@@ -1579,7 +1579,7 @@ __global__ void k_cvt_reconstruction(
                         if (fabs(dx5[1]) < 5e-4 && fabs(dx5[0]) < 2e-4 && fabs(dx5[3]) < 5e-4 && fabs(dx5[4]) < 2e-4) break;
                     }
                     float pT_rk = 1.0f / fabsf(kap_rk);
-                    if (p_pre >= 0.65f && pT_rk >= 0.18f && pT_rk <= 4.5f && fabsf(pT_rk - pT) < 0.35f * pT) {
+                    if (p_pre >= 0.58f && pT_rk >= 0.18f && pT_rk <= 4.5f && fabsf(pT_rk - pT) < 0.35f * pT) {
                         pT = pT_rk;
                         phi0 = ph_rk;
                         Rc = pT / (0.00299792458f * fabsf(Bz_T));
@@ -1779,9 +1779,9 @@ __global__ void k_cvt_reconstruction(
         trk.e7  = bmt_edge(0, cal.bmt[0].radius + 0.5f * cal.bmt[0].drift_gap, trk.r7_x,  trk.r7_y,  trk.r7_z);
         trk.e12 = bmt_edge(5, cal.bmt[5].radius + 0.5f * cal.bmt[5].drift_gap, trk.r12_x, trk.r12_y, trk.r12_z);
 
-        // Exact physical cylinder reach: a helix of diameter 2*Rc cannot reach CTOF/CND when R/(2*Rc) >= 0.955!
-        float r_ctof = 26.6213f;
-        if (r_ctof * inv2Rc < 0.935f) {
+        // Exact physical CTOF inner-face reach (R_in = 25.11 cm; mid-paddle R = 26.6213 cm)
+        if (25.11f * inv2Rc < 0.995f) {
+            float r_ctof = (inv2Rc > 1e-6f) ? fminf(26.6213f, 0.985f / inv2Rc) : 26.6213f;
             float phi_ct = helix_phi(r_ctof), s_ct = helix_s(r_ctof);
             trk.ctof_x = r_ctof * cosf(phi_ct);
             trk.ctof_y = r_ctof * sinf(phi_ct);
@@ -2195,14 +2195,33 @@ __global__ void k_event_builder_and_match(
             float sc = dphi * 26.6f + 0.15f * dz;
             if (sc < best_sc) { best_sc = sc; best_ct = k; }
         }
-        // Exact COATJAVA EBMatching: real charged CD track claims ONLY its best_ct CTOF hit + matching CND hits (no valid==2 ghost veto, no extra CTOF splash loop!)
+        // Exact COATJAVA EBMatching: real charged CD track claims ONLY its best_ct CTOF hit + at most 1 closest CND hit per layer (3D dist < 11 cm)!
         auto veto_cd_neutrals = [&]() {
             if (best_ct >= 0) used_ct[best_ct] = true;
+            if (trk.cnd_path <= 0.0f || n_cn <= 0) return;
             float cn_tphi = atan2f(trk.cnd_y, trk.cnd_x);
-            for (int k = 0; k < n_cn; ++k) {
-                float dphi = fabsf(remainderf(atan2f(ev_cnd[k].y, ev_cnd[k].x) - cn_tphi, 6.2831853f));
-                float dz = fabsf(ev_cnd[k].z - trk.cnd_z);
-                if (dphi < 0.262f && dz < 20.0f) used_cn[k] = true;
+            float pT_cn = fmaxf(0.15f, hypotf(trk.px, trk.py));
+            float tanL_cn = trk.pz / pT_cn;
+            float Bz_cn = -5.0f * raw.solenoid_scale[ev];
+            float inv2Rc_cn = (0.00299792458f * fabsf(Bz_cn)) / (2.0f * pT_cn);
+            float csgn_cn = ((float)trk.q * Bz_cn < 0.0f) ? +1.0f : -1.0f;
+            for (int lay = 1; lay <= 3; ++lay) {
+                float dr = (float)(lay - 1) * 3.1f;
+                float Rl = 30.5f + dr;
+                float phi_l = cn_tphi + csgn_cn * dr * inv2Rc_cn / sqrtf(fmaxf(0.15f, 1.0f - (Rl * inv2Rc_cn) * (Rl * inv2Rc_cn)));
+                float xl = Rl * cosf(phi_l), yl = Rl * sinf(phi_l);
+                float zl = trk.cnd_z + dr * tanL_cn;
+                int best_ck = -1;
+                float best_cd3 = 10.0f;
+                float t_cnd_exp = has_start_time ? (startTime + (trk.cnd_path + dr) / 21.0f) : 0.0f;
+                for (int k = 0; k < n_cn; ++k) {
+                    if (used_cn[k] || ev_cnd[k].layer != lay) continue;
+                    if (has_start_time && fabsf(ev_cnd[k].time - t_cnd_exp) > 8.0f) continue;
+                    float dxk = ev_cnd[k].x - xl, dyk = ev_cnd[k].y - yl, dzk = ev_cnd[k].z - zl;
+                    float d3 = sqrtf(dxk*dxk + dyk*dyk + dzk*dzk);
+                    if (d3 < best_cd3) { best_cd3 = d3; best_ck = k; }
+                }
+                if (best_ck >= 0) used_cn[best_ck] = true;
             }
         };
         if (trk.valid == 2) {
@@ -2330,14 +2349,15 @@ __global__ void k_event_builder_and_match(
             bool has_pcal = (ec0.layer == 1);
             for (int next_lay = pass_lay + 1; next_lay < 3; ++next_lay) {
                 int8_t want_lay = (next_lay == 1) ? 4 : 7;
-                int best_j = -1; float best_cos = 0.985f; // ~9.9 deg cone in same sector
+                int best_j = -1; float best_d3 = 40.0f; // Exact COATJAVA Line3D ECAL neutral matching (40 cm vs old 121 cm cone!)
                 for (int j = 0; j < n_ec; ++j) {
                     if (used_ec[j] || ev_ecal[j].sec != ec0.sec || ev_ecal[j].layer != want_lay) continue;
                     float dxj = ev_ecal[j].x - vx, dyj = ev_ecal[j].y - vy, dzj = ev_ecal[j].z - vz;
-                    float pj = sqrtf(dxj*dxj + dyj*dyj + dzj*dzj);
-                    if (pj < 10.0f) continue;
-                    float cang = (dxj*ux0 + dyj*uy0 + dzj*uz0) / pj;
-                    if (cang > best_cos) { best_cos = cang; best_j = j; }
+                    float proj = dxj*ux0 + dyj*uy0 + dzj*uz0;
+                    if (proj < 10.0f) continue;
+                    float rx = dxj - proj*ux0, ry = dyj - proj*uy0, rz = dzj - proj*uz0;
+                    float d3 = sqrtf(rx*rx + ry*ry + rz*rz);
+                    if (d3 < best_d3) { best_d3 = d3; best_j = j; }
                 }
                 if (best_j >= 0) {
                     used_ec[best_j] = true;
