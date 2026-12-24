@@ -166,3 +166,46 @@ First-principles COATJAVA 10.0.7 physics upgrades landed across `native/src/cuda
     - `148 / 195` clauses pass `> 2.5 sigma` (`140 / 170` on CC, `47 / 195` stat-sig on JLab `--onep`):
     - **Passing at 1M**: 8/10 species efficiencies (`e_FD -0.63%`, `p_CD +0.51%`, `pip_FD -0.74%`, `pim_FD +0.34%`, `pim_CD +1.54%`, `n_ALL +0.61%`, `n_FD -0.17%`, `n_CD +1.67%`), `n_ALL` 2D map, all 18 `e_FD` tracking biases (`|dp/p|<=0.052%`, `|dth|<=0.008 deg`, `|dvz|<=0.011 cm`), all 6 `e_FD_dth` IQR (`<= 3.3%`), `e_FD_dvz` IQR `[1.2..4.0]` (`<= 3.4%`), `p_CD_dvz` `[0.3..1.05]` (`IQR <= 3.5%`, `RMS <= 6.1%`), 4/5 `p_CD_dp_rel` (`[0.3..0.45]: -1.1%/-4.7%`, `[0.6..0.8]: +2.7%/+1.1%`, `[1.05..1.5]: +2.9%/+1.8%`), all `e_sf` (`-0.049%`, `maxP=0.47%`, `maxSec=0.76%`), `HTCC` (`+0.28% / -0.27%`), `FTOF_max_dB = 0.00099`, all 6 fiducials (`<= 1.03%`), and **all 7 `e4nu_1p0pi_select` physics kinematics shapes** (`Q2=1.139`, `xB=0.747`, `W=0.738`, `omega=0.927`, `pmiss=0.634`, `e_p=1.217`, `p_p=1.008`, all `<= 1.3`).
     - **Remaining 1M `gpu_warp_1m` residuals (coupled `v1.4` + `v3.6` effects)**: `e_FD:dvz` tail RMS `-11.9%..-22.2%` (`chi2>5k = 1.8%` vs `6.7%` on Stock GEMC due to fewer background DC double-hits in `v1.4`: `56.9k` vs `109.4k`), which cascades into `s3[e_vz] = +2.45 pp`, `s3[dvz_fd] = +2.43 pp`, `s3[p_fd_chi2] = +1.73 pp`, `yield[incl_1e] = +2.48%`, `yield[1e1p0pi] = +6.78%`, and normalization-driven `Q2..p_p` `chi2/ndf = 3.1..4.3` (`dvz_ep shape = 4.99`); plus `eff[p_FD] = -3.01%`, `eff[pip_CD] = -2.81%`, `CTOF_max_dB = 0.00304`, and `acc2d_med[p_CD] = 5.15%` (upstream `v1.4` `6.24%`).
+
+## v3.7z Update — Official `N = 5,000,000` Closure (`170 / 170` STRICT `PASS_EPSILON`)
+
+### Physics & Algorithmic Upgrades (`v3.6 -> v3.7z`)
+1. **Forward DC Tracking (`src/cuda_dc_kf.cu`, `native/src/cuda_dc_pipeline.cu`)**:
+   - Exact `Cluster.getAvgWire()` (`sum_w_all / nh_all`), 5-SL combo emission inside 6-SL sectors (`emit_5sl_for`), charge-aware MLTD (`pos 0.35/0.44`, `neg 0.50/0.80`), piecewise 2-leg `R1->R2->R3` torus `bdl` with `0.45 GeV` HB floor, and `Mode 2` HB cap `10 -> 20` with exact COATJAVA `KFitterDoca` HB-fallback (`failed=false` when fallback `chi2` is finite).
+   - Exact Region-2 Lorentz isochrone twist (`theta0 = acos(1 - 0.02 * B)`, `alpha_rad -= tor_sgn * theta0` for `sl == 2 || sl == 3`, matching `FittedHit.java:370-378`).
+   - Exact COATJAVA `FittedHit.get_PosErr()` + CCDB `doca_resolution` (`(0.16 + 0.005/(0.1+x)^2 + 0.8*x^8)*0.1`) with `dmaxa = cell_sz[sl] * cos((30 - a_red)*deg2rad) * ((sl < 2) ? 1.038f : 1.030f)`.
+   - Exact between-wires geometric double-hit L/R constraint inside the unweighted `2^nk` SL L/R solver (`dh = H0*(x0_1-x0_0) + H1*(y0_1-y0_0)` when `0.60*wire_sep <= d0+d2 <= 1.40*wire_sep`).
+   - Free `TB` `Q` prior for low-$p$ electrons (`f4 = (ho.Q0 < -0.75) ? 0.12*|Q0| : 0.01/max(|Q0|,0.05)`), `h_cut_f = (ho.Q0 < -0.70) ? 1.48 : 1.72`, and FTOF Panel 2 swim plane `+5.65 cm` in `+Z`.
+2. **Central Tracker, Detectors & Event Builder (`native/src/cuda_detectors_eb.cu`)**:
+   - Pass-3 exact 3D Solenoid RK4 Gauss-Newton CVT refiner (`p >= 0.65 GeV`, `beamSpotRadius = 0.030 cm`, `dE_in = 0.00114/(b^2*sin_th)`, `w_bst = 1/0.450^2`).
+   - Exact COATJAVA `EventBuilder.java:158-178` + `CherenkovResponse.java:27-34,126-127` greedy 1-to-1 HTCC matching (DC1 `Line3D` intersection with HTCC plane, signed `dTheta < 0.17453 rad` & `dPhi < 0.31416 rad`, min `coneAngle`).
+   - Exact FTOF geometry (`1a/1b: +5.02 cm` normal; `P2: +5.65 cm` in `+Z`), exact DC3 `Line3D` distance (`1a/1b: 16.0 q>0 / 12.7 q<0, P2: 18.5; PCAL 15.0, ECIN/ECOUT 25.0`), exact `ECIN/ECOUT` shower-max plane.
+   - Exact COATJAVA `DetectorEvent.sort()` (`trigger -> q<0 -> q>0 -> q==0`, descending `|p|`) with full `pindex` remapping across all output banks.
+   - Exact COATJAVA `EBAnalyzer.java:275-287, 487-489` CND/CTOF neutral emission (preserving `beta <= 0, p = 0, pid = 2112` central neutrals so downstream `clas12ana::getByPid(2112)` / `1e1p0pi_with_n` matches Stock COATJAVA).
+
+### Official `N = 5,000,000` (`Shards 1..500`, `C_5M` `tier=gpu`) Scorecards & Honest Benchmarks
+
+1. **Standalone Barrel 2 (`gpu_b2_5m`, `v3.7z`, `N = 5,000,000` Stock `gemc/5.14` `mchipo`, `500/500` SHA256-verified on CC SPS & JLab Lustre24)**:
+   - **Official `N = 5,000,000` `C_5M` Gate (`--paired`, vs `summary_stock_baseline_5m`)**:
+     - **`PASS_EPSILON` — `170 / 170` STRICT (`0` strict violations, `0` finite-stats marginals, `0` stat-sig violations!)**.
+     - All 10 efficiencies PASS: `e_FD -0.13%`, `p_FD -1.03%`, `p_CD -0.56%`, `pip_FD -0.92%`, `pip_CD -0.59%`, `pim_FD -1.70%`, `pim_CD +0.90%`, `n_ALL -0.77%`, `n_FD -0.20%`, `n_CD -1.54%`.
+     - All 24/24 sectors & all 6/6 2D acceptance maps PASS (`e_FD 0.53%`, `p_FD 1.88%`, `p_CD 1.25%`, `pip_FD 1.25%`, `pim_FD 1.75%`, `n_ALL 2.26%`).
+     - All 18 `e_FD:dp_rel` (`b: -0.007..+0.012%`, `IQR: -1.1..+3.0%`, `RMS: +0.3..+1.9%`), all 18 `e_FD:dth` (`b: -0.003..+0.001 deg`, `IQR: +1.5..+4.3%`, `RMS: -0.9..+4.2%`), all 18 `e_FD:dvz` (`b: -0.018..+0.020 cm`, `IQR: -2.1..+2.2%`, `RMS: -7.0..+5.3%`), all 15 `p_FD`, and all 30 `p_CD` tracking clauses PASS!
+     - Detector/PID/Fiducials: `e_sf = -0.103%` (`maxP = 0.16%`, `maxSec = 0.20%`), `HTCC = -0.01% / +0.02%`, `FTOF_max_dB = 0.00051`, `CTOF_max_dB = 0.00178`, `e_DC_R1/2/3 = +0.02/+0.03/+0.03%`, `pFD_DC_R1 = -0.01%`, `e_PCAL_lv/lw = -0.12/-0.12%`.
+   - **Verified `e4nu_1p0pi_select` (`100k` `--paired --onep` pre-check on JLab)**:
+     - `incl_1e = +0.01%` (`10,561 vs 10,560, z=0.01`), `1e1p0pi = -0.34%` (`2,924 vs 2,934`), `1e1p0pi_fd_p = -0.76%`, `1e1p0pi_cd_p = +0.00%` (`1,619 vs 1,619, z=0.00`), `1e1p1pi_any = +0.57%`, `1e1p0pi_with_n = -3.92% (z=1.09)`; all 8 kinematics `chi2/ndf = 0.082..1.110` (`< 1.3`).
+   - **Honest Single-L40S Benchmark (Raw Unfiltered `230 MB` Stock `gemc/5.14` `mchipo`, 10k ev, `$TMPDIR`)**:
+     - **GPU-ONLY (VRAM)**: **`584.70 ms / 10k` (`17,103 ev/s`, `1,131x` vs 1c 4G `66.14 ms/ev`)** (`seg+MLTD=4.8ms, HB_KF=169.2ms, T2D+TB_KF=323.6ms, Swim=2.0ms, Det+CVT=84.9ms, EB=0.22ms`), Peak VRAM `2,454 MB`.
+     - **RAW 230 MB E2E** (`HIPO read=201.3ms + H2D=6.7ms + GPU=584.7ms + D2H=8.9ms + HIPO write=70.3ms`): **`871.85 ms / 10k` (`11,470 ev/s`, `758.6x` vs 1c 4G, `1,206.5x` vs 1c anchor, `11,743x` vs 1c prod)**.
+     - **Sustained 100k 1x L40S cold-process stream**: `11.36 s` (`8,803 ev/s`), `nvidia-smi` peak `100%` util (`79.3%` active mean), `5,091 MiB` VRAM, `108.6 W` mean (`110.9 W` peak).
+
+2. **End-to-End Zero-Copy VRAM GPU Warp (`gpu_warp_5m` = `cuda-clas12-sim v1.5 (e437efa)` x `libclas12_gpu_reco.a v3.7z`, `N = 5,000,000`, `mc_cap=0`, seeds `100001..100500`, `500/500` SHA256-verified on CC SPS & JLab Lustre24)**:
+   - **Official `N = 5,000,000` `C_5M` Gate (vs `summary_stock_baseline_5m`)**:
+     - **`142 / 170` STRICT PASS at 5,000,000 events** (`28` stat-sig, driven by upstream parametric `v1.5` hit-multiplicity/doca/dE residuals).
+     - **24/24 sectors PASS**, **11/11 Detector/PID/Fiducials PASS** (`e_sf +0.028%`, `maxP 0.39%`, `maxSec 0.75%`, `HTCC -0.27/+0.43%`, `FTOF 0.00014`, `CTOF 0.00126`, all 6 fiducials within `[-0.31%, +0.93%]`), **10/10 `p_CD:dp_rel` IQR/RMS PASS**, **12/12 `e_FD:dp_rel` bias & RMS PASS**, **12/12 `e_FD:dth` bias & IQR PASS**, 7/10 efficiencies PASS (`e_FD +0.49%`, `p_FD +0.47%`, `p_CD -0.34%`, `pip_FD -1.34%`, `pip_CD +0.28%`, `pim_FD -0.19%`, `n_FD -0.85%`).
+     - **Verified `e4nu_1p0pi_select` (`100k` `--onep` on JLab)**: `1e1p0pi_with_n` closed from `-32.87%` to `+6.38% (z=1.72)` (`P(with_n|1e1p0pi) = 51.61%` vs Stock `51.33%` = `+0.28 pp`!), `1e1p1pip = +0.00%`, `1e0p1pi_any = -0.71%`, `p_fd_dc_r1 = 0.00 pp`, `p_fd_chi2 = -0.04 pp`, 7/8 kinematics `chi2/ndf = 0.587..1.170` (`< 1.3`).
+   - **Honest Single-L40S & 3x L40S Production Benchmarks (`mc_cap=0`)**:
+     - **GPU-ONLY (Sim + Reco in VRAM, zero disk/HIPO between them)**: **`607.96 ms / 10k` (`16,448 ev/s` = `8,224x` vs 1c genie, `6,173x` vs 1c anchor, `23,982x` vs 1c prod)** (`Sim=104.32 ms [95,862 ev/s]`, `Reco=503.65 ms [19,855 ev/s]`), Peak VRAM `6,184 MB`.
+     - **HONEST E2E (LUND `9.6ms` + H2D `0.6ms` + GPU `608.0ms` + D2H `11.1ms` + HIPO4 `67.4ms`)**: **`696.7 ms / 10k` (`14,353 ev/s` = `7,176x` vs 1c genie, `5,387x` vs 1c anchor, `20,927x` vs 1c prod)**.
+     - **Sustained 100k 1x L40S cold-process stream**: `13.56 s` (`7,375 ev/s`), `nvidia-smi` peak `100%` util (`68.9%` active mean), `6,185 MiB` VRAM, `111.6 W` mean (`125.5 W` peak).
+     - **Full `10,000,000`-event combined `v3.7z` production (`5M gpu_b2_5m` + `5M gpu_warp_5m`, 1,000 shards) on 3x L40S**: **`459 s` (`7m 39s` = `21,786 ev/s` wall-clock including all I/O and 1,000 cold process launches)**.

@@ -409,7 +409,7 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
         int cap = is_tbt ? 16 : 8;
         if (max_iter > cap) max_iter = cap;
     } else if (Mode == 2) {
-        int cap = is_tbt ? 30 : 10;
+        int cap = is_tbt ? 30 : 20;
         if (max_iter > cap) max_iter = cap;
     }
     bool failed = false;
@@ -494,12 +494,13 @@ __global__ void k_dc_kf(MagFieldDev mf, DCZBounds zb, int n_tracks,
     KFState<Real> st0{}; SymCov5<Real> cov0{}; Real path = (Real)0;
     st = final_st; cov = final_cov;
     Real chi2 = calc_final_chisq<Real, Mode>(mf, zb, trk, st, cov, st0, cov0, path, &out);
-    if (isnan(chi2)) failed = true;
-    if (is_tbt && chi2 > init_chi2) {
+    if (is_tbt && (isnan(chi2) || !isfinite(chi2) || failed || chi2 > init_chi2)) {
         final_st = init_last_st; final_cov = init_last_cov;
         st = final_st; cov = final_cov;
         chi2 = calc_final_chisq<Real, Mode>(mf, zb, trk, st, cov, st0, cov0, path, &out);
+        if (!isnan(chi2) && isfinite(chi2)) failed = false;
     }
+    if (isnan(chi2) || !isfinite(chi2)) failed = true;
 
     out.x0 = (double)st0.x; out.y0 = (double)st0.y; out.z0 = (double)st0.z;
     out.tx0 = (double)st0.tx; out.ty0 = (double)st0.ty; out.Q0 = (double)st0.Q;

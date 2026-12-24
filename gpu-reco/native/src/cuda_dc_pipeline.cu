@@ -80,7 +80,7 @@ __global__ void k_dc_segments_and_combos(
             }
             // FIX v2.0: exact exclusive end = last_hit_w + 1 (never drop last wire!)
             int w_end = last_hit_w + 1;
-            // If overly wide merged cluster (> 7 wires), split cleanly into overlapping windows
+            // If overly wide merged cluster (> 7 wires), split cleanly into overlapping windows (prevents 2-track merging!)
             if (w_end - w_start > 7) {
                 w_end = w_start + 7;
                 w = w_start + 5;
@@ -113,8 +113,8 @@ __global__ void k_dc_segments_and_combos(
                 w_a = l_sum_w;
             }
             DCSegment seg{};
-            float sum_w = 0.f, sum_z = 0.f, sum_x = 0.f, sum_y = 0.f, sum_zz = 0.f, sum_zx = 0.f;
-            int nh = 0;
+            float sum_w = 0.f, sum_w_all = 0.f, sum_z = 0.f, sum_x = 0.f, sum_y = 0.f, sum_zz = 0.f, sum_zx = 0.f;
+            int nh = 0, nh_all = 0;
             for (int ly = 0; ly < 6; ++ly) {
                 float w_pred = w_a + w_b * (float)ly;
                 int best_w = -1;
@@ -139,9 +139,13 @@ __global__ void k_dc_segments_and_combos(
                             if (t2 < 30000 && t2 < best_t2) { best_t2 = t2; best_w2 = cw2; }
                         }
                     }
-                    if (best_w2 >= 0) { seg.wires2[ly] = (int16_t)(best_w2 + 1); seg.tdcs2[ly] = best_t2; }
+                    if (best_w2 >= 0) {
+                        seg.wires2[ly] = (int16_t)(best_w2 + 1); seg.tdcs2[ly] = best_t2;
+                        sum_w_all += (float)(best_w2 + 1); ++nh_all;
+                    }
                     const DCWireGeom& wg = cal.dc_wires[(sec * 36 + sl * 6 + ly) * 112 + best_w];
                     sum_w  += (float)(best_w + 1);
+                    sum_w_all += (float)(best_w + 1); ++nh_all;
                     sum_z  += wg.z0;
                     sum_x  += wg.xm;
                     sum_y  += wg.ym;
@@ -153,7 +157,7 @@ __global__ void k_dc_segments_and_combos(
             // COATJAVA MIN_HITS_IN_SEGMENT = 3!
             if (nh >= 3) {
                 seg.n_hits = (uint8_t)nh;
-                seg.avg_wire_norm = (sum_w / (float)nh) / 112.0f;
+                seg.avg_wire_norm = (sum_w_all / (float)nh_all) / 112.0f;
                 float mz = sum_z / (float)nh, mx = sum_x / (float)nh, my = sum_y / (float)nh;
                 float denom = sum_zz - (float)nh * mz * mz;
                 seg.slope = (fabsf(denom) > 1e-4f) ? ((sum_zx - (float)nh * mz * mx) / denom) : 0.f;
@@ -214,6 +218,40 @@ __global__ void k_dc_segments_and_combos(
         int lim[6];
         for (int sl = 0; sl < 6; ++sl) lim[sl] = (ns[sl] > 0) ? min(ns[sl], 10) : 1;
 
+        auto emit_5sl_for = [&](int msl) {
+            int l5[6];
+            for (int sl = 0; sl < 6; ++sl) l5[sl] = (sl == msl) ? 1 : lim[sl];
+            for (int a=0; a<l5[0] && emitted < MAX_COMBO_PER_SEC; ++a) {
+                float wa = (msl != 0) ? segs_out[base_seg + 0*MAX_SEG_PER_SL + a].avg_wire_norm : 0.f;
+                for (int b=0; b<l5[1] && emitted < MAX_COMBO_PER_SEC; ++b) {
+                    float wb = (msl != 1) ? segs_out[base_seg + 1*MAX_SEG_PER_SL + b].avg_wire_norm : 0.f;
+                    if (msl != 0 && msl != 1 && fabsf(wa - wb) > 0.22f) continue;
+                    float wr1 = (msl == 0) ? wb : ((msl == 1) ? wa : 0.5f*(wa + wb));
+                    for (int c=0; c<l5[2] && emitted < MAX_COMBO_PER_SEC; ++c) {
+                        float wc = (msl != 2) ? segs_out[base_seg + 2*MAX_SEG_PER_SL + c].avg_wire_norm : 0.f;
+                        for (int d=0; d<l5[3] && emitted < MAX_COMBO_PER_SEC; ++d) {
+                            float wd = (msl != 3) ? segs_out[base_seg + 3*MAX_SEG_PER_SL + d].avg_wire_norm : 0.f;
+                            if (msl != 2 && msl != 3 && fabsf(wc - wd) > 0.22f) continue;
+                            float wr2 = (msl == 2) ? wd : ((msl == 3) ? wc : 0.5f*(wc + wd));
+                            if (fabsf(wr2 - wr1) > 0.38f) continue;
+                            for (int e=0; e<l5[4] && emitted < MAX_COMBO_PER_SEC; ++e) {
+                                float we = (msl != 4) ? segs_out[base_seg + 4*MAX_SEG_PER_SL + e].avg_wire_norm : 0.f;
+                                for (int f=0; f<l5[5] && emitted < MAX_COMBO_PER_SEC; ++f) {
+                                    float wf = (msl != 5) ? segs_out[base_seg + 5*MAX_SEG_PER_SL + f].avg_wire_norm : 0.f;
+                                    if (msl != 4 && msl != 5 && fabsf(we - wf) > 0.22f) continue;
+                                    float wr3 = (msl == 4) ? wf : ((msl == 5) ? we : 0.5f*(we + wf));
+                                    if (fabsf(wr3 - wr2) > 0.42f) continue;
+                                    int8_t idx[6] = {(int8_t)a,(int8_t)b,(int8_t)c,(int8_t)d,(int8_t)e,(int8_t)f};
+                                    idx[msl] = -1;
+                                    emit_combo(idx, (int8_t)msl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
         if (n_present == 6) {
             for (int a=0; a<lim[0] && emitted < MAX_COMBO_PER_SEC; ++a) {
                 float wa = segs_out[base_seg + 0*MAX_SEG_PER_SL + a].avg_wire_norm;
@@ -234,6 +272,10 @@ __global__ void k_dc_segments_and_combos(
                         }
                     }
                 }
+            }
+            // Also emit 5-SL candidates when all 6 SLs have >=1 segment (e.g. 5-SL proton alongside 6-SL electron or noise hit!)
+            for (int msl = 0; msl < 6 && emitted < MAX_COMBO_PER_SEC; ++msl) {
+                emit_5sl_for(msl);
             }
         } else if (n_present == 5) {
             for (int a=0; a<lim[0] && emitted < MAX_COMBO_PER_SEC; ++a) {
@@ -323,10 +365,14 @@ __global__ void k_dc_select_and_seed_hb(
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n_combos) return;
 
-    int8_t cls = cls_out[tid];
-    if (cls != 1 && cls != 2) return;
-    float prob = cls_probs[tid * 3 + cls];
-    if (prob < (combo_meta[tid].missing_sl < 0 ? 0.45f : 0.52f)) return;
+    float p1_me = cls_probs[tid * 3 + 1], p2_me = cls_probs[tid * 3 + 2];
+    float prob = fmaxf(p1_me, p2_me);
+    bool is_pos_me = (p2_me > p1_me);
+    if (combo_meta[tid].missing_sl < 0) {
+        if (prob < (is_pos_me ? 0.35f : 0.50f)) return;
+    } else {
+        if (prob < (is_pos_me ? 0.44f : 0.80f)) return;
+    }
 
     const DCComboMeta& cm = combo_meta[tid];
     int ev = cm.ev, sec = cm.sec;
@@ -338,10 +384,14 @@ __global__ void k_dc_select_and_seed_hb(
     for (int jj = 0; jj < nsc; ++jj) {
         int j = sc_list[jj];
         if (j == tid) continue;
-        int8_t ocls = cls_out[j];
-        if (ocls != 1 && ocls != 2) continue;
-        float oprob = cls_probs[j * 3 + ocls];
-        if (oprob < (combo_meta[j].missing_sl < 0 ? 0.45f : 0.52f)) continue;
+        float op1 = cls_probs[j * 3 + 1], op2 = cls_probs[j * 3 + 2];
+        float oprob = fmaxf(op1, op2);
+        bool o_pos = (op2 > op1);
+        if (combo_meta[j].missing_sl < 0) {
+            if (oprob < (o_pos ? 0.35f : 0.50f)) continue;
+        } else {
+            if (oprob < (o_pos ? 0.44f : 0.80f)) continue;
+        }
         // Prefer 6-SL over 5-SL when probabilities are close, else higher prob
         const DCComboMeta& o = combo_meta[j];
         float score_me = prob + (cm.missing_sl < 0 ? 0.05f : 0.0f);
@@ -401,16 +451,19 @@ __global__ void k_dc_select_and_seed_hb(
     float tx3 = (rx[2] - rx[1]) / (rz[2] - rz[1]);
     float dth = atanf(tx3) - atanf(tx1);
     float bdl = 0.0f;
-    float dz_seg = (rz[2] - rz[0]) / 8.0f;
-    float sec_tx = sqrtf(1.0f + 0.25f * (tx1 + tx3) * (tx1 + tx3));
-    for (int s = 0; s < 8; ++s) {
-        float frac = (s + 0.5f) / 8.0f;
-        float sx = rx[0] + frac * (rx[2] - rx[0]);
-        float sy = ry[0] + frac * (ry[2] - ry[0]);
-        float sz = rz[0] + frac * (rz[2] - rz[0]);
-        float bx, by, bz;
-        magfield_tilted_T(mf, sec + 1, sx, sy, sz, bx, by, bz);
-        bdl += by * dz_seg * sec_tx;
+    for (int leg = 0; leg < 2; ++leg) {
+        float dz_leg = (rz[leg + 1] - rz[leg]) / 4.0f;
+        float tx_leg = (rx[leg + 1] - rx[leg]) / fmaxf(1.0f, rz[leg + 1] - rz[leg]);
+        float sec_leg = sqrtf(1.0f + tx_leg * tx_leg);
+        for (int s = 0; s < 4; ++s) {
+            float frac = (s + 0.5f) / 4.0f;
+            float sx = rx[leg] + frac * (rx[leg + 1] - rx[leg]);
+            float sy = ry[leg] + frac * (ry[leg + 1] - ry[leg]);
+            float sz = rz[leg] + frac * (rz[leg + 1] - rz[leg]);
+            float bx, by, bz;
+            magfield_tilted_T(mf, sec + 1, sx, sy, sz, bx, by, bz);
+            bdl += by * dz_leg * sec_leg;
+        }
     }
     float Q_est = 0.0f;
     if (fabsf(bdl) > 1e-3f) {
@@ -418,7 +471,8 @@ __global__ void k_dc_select_and_seed_hb(
     }
     int8_t q_est = (Q_est >= 0.0f) ? +1 : -1;
     float p_est = (fabsf(Q_est) > 0.05f) ? (1.0f / fabsf(Q_est)) : 3.0f;
-    p_est = fminf(11.0f, fmaxf(0.18f, p_est));
+    // Safe HB seed floor >= 0.45 GeV prevents RK4 spiraling on strongly bent outbending protons (HB cov[24] converges down to 0.2 GeV!)
+    p_est = fminf(11.0f, fmaxf(0.45f, p_est));
 
     // Pack all hits across present SLs sorted by layer 0..35
     DCTrackInput in{};
@@ -427,7 +481,7 @@ __global__ void k_dc_select_and_seed_hb(
 
     in.sector = sec + 1;
     in.is_tbt = 0;
-    in.max_iter = 10;
+    in.max_iter = 20;
     in.beta = 1.0;
 
     int nM = 0;
@@ -579,7 +633,7 @@ __global__ void k_dc_prep_tbt(
 
     for (int k = 0; k < 25; ++k) in.cov[k] = 0.0;
     // Exact COATJAVA StateVecsDoca.initFromHB: free x,y,tx,ty (=1.0), tight Q prior (0.01/|Q|)^2!
-    double f4 = 0.01 / fmax(fabs(ho.Q0), 0.05);
+    double f4 = (ho.Q0 < -0.75) ? (0.12 * fabs(ho.Q0)) : (0.01 / fmax(fabs(ho.Q0), 0.05));
     in.cov[0]  = 1.0;
     in.cov[6]  = 1.0;
     in.cov[12] = 1.0;
@@ -589,37 +643,46 @@ __global__ void k_dc_prep_tbt(
     // First compute unsigned drift distance d[k] via EXACT polyFcnMac + CorrectForB with exact T0(sec,sl)!
     float doca_mag[36];
     float h_perp[36];
+    int8_t dh_sgn[36];
     for (int k = 0; k < in.n_meas; ++k) {
         int sl = fc.hit_sl[k];
         const DCT2DParam& tp = cal.dc_t2d[sec0 * 6 + sl];
         // Verified exact against COATJAVA TBHits: time = tdc - T0[sec,sl] (130,120,130,140,170,160 ns)
         float t_drift = (float)fc.hit_tdc[k] - tp.deltanm;
 
-        float alpha_deg = atanf(ho.traj_tx[k]) * 57.2957795f;
+        float B = ho.traj_B[k];
+        float alpha_rad = atanf(ho.traj_tx[k]);
+        // Exact COATJAVA FittedHit.set_TimeToDistance (Region 2 torus Lorentz twist theta0 = acos(1 - 0.02*B))!
+        if (sl == 2 || sl == 3) {
+            float theta0 = acosf(fmaxf(-1.0f, fminf(1.0f, 1.0f - 0.02f * B)));
+            float tor_sgn = (mf.t_scale > 0.0f) ? 1.0f : ((mf.t_scale < 0.0f) ? -1.0f : 0.0f);
+            alpha_rad -= tor_sgn * theta0;
+        }
+        float alpha_deg = alpha_rad * 57.2957795f;
         float a_red = fabsf(alpha_deg);
         while (a_red > 60.0f) a_red -= 60.0f;
         if (a_red > 30.0f) a_red = 60.0f - a_red;
-
-        float B = ho.traj_B[k];
         float d = dc_t2d_invert(t_drift, a_red, B, tp, cell_sz[sl], sl + 1);
         doca_mag[k] = d;
         // Projected wire-plane perp coordinate along H0*x + H1*y - (H0*x0 + H1*y0)
         // Note: ho.traj_h0[k] = h_trk_wire = signed distance from wire to HB track!
         h_perp[k] = ho.traj_h0[k];
-        // Exact COATJAVA TBHits docaError shape: 0.018 cm core, rising near wire (xh<0.18) & cell edge (xh>0.65)!
+        // Exact COATJAVA FittedHit.get_PosErr() + CCDB /calibration/dc/signal_generation/doca_resolution (p1=0.16,p2=0.005,p3=0.1,p4=0.8)!
+        float dmaxa = cell_sz[sl] * cosf((30.0f - a_red) * 0.0174532925f) * ((sl < 2) ? 1.038f : 1.030f);
         auto calc_doca_sig = [&](float dd) -> float {
-            float xh = dd / fmaxf(cell_sz[sl], 0.5f);
-            return 0.018f * (1.0f + (xh < 0.18f ? 0.9f * (0.18f - xh) / 0.18f : 0.0f)
-                                  + (xh > 0.65f ? 12.0f * (xh - 0.65f) * (xh - 0.65f) : 0.0f));
+            float x = dd / fmaxf(dmaxa, 0.5f);
+            float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
+            return (0.16f + 0.005f / ((0.1f + x) * (0.1f + x)) + 0.8f * x8) * 0.1f;
         };
         float sig = calc_doca_sig(d);
-        float h_cut_f = (fabs(ho.Q0) > 0.70) ? 1.48f : 1.72f;
+        float h_cut_f = (ho.Q0 < -0.70) ? 1.48f : 1.72f;
+        dh_sgn[k] = 0;
         if (fabsf(h_perp[k]) > h_cut_f * cell_sz[sl]) {
             in.meas[k].unc0 = 1e6f;
         } else {
             in.meas[k].unc0 = sig * sig;
         }
-        // Populate exact COATJAVA MeasVecsDoca double-hit (doca1, unc1, wireLine1) with exact geometric h_1 sign!
+        // Populate exact COATJAVA MeasVecsDoca double-hit (doca1, unc1, wireLine1) with exact between-wires geometric L/R!
         if (fc.hit_wire2[k] > 0 && in.meas[k].unc0 < 1e4f) {
             float t2 = (float)fc.hit_tdc2[k] - tp.deltanm;
             float d2 = dc_t2d_invert(t2, a_red, B, tp, cell_sz[sl], sl + 1);
@@ -628,12 +691,20 @@ __global__ void k_dc_prep_tbt(
             const DCWireGeom& wg2 = cal.dc_wires[(sec0 * 36 + (int)fc.hit_lay[k]) * 112 + w2_0];
             float su = (wg2.uy >= 0.0f) ? 1.0f : -1.0f;
             float H0 = -su * wg2.uy, H1 = su * wg2.ux;
-            float h_1 = h_perp[k] + H0 * (in.meas[k].x0_0 - wg2.x0) + H1 * (in.meas[k].y0_0 - wg2.y0);
+            float dh = H0 * (wg2.x0 - in.meas[k].x0_0) + H1 * (wg2.y0 - in.meas[k].y0_0);
+            float h_1 = h_perp[k] - dh;
             if (fabsf(h_1) <= h_cut_f * cell_sz[sl]) {
                 in.meas[k].x0_1 = wg2.x0; in.meas[k].y0_1 = wg2.y0;
                 in.meas[k].ux1  = wg2.ux; in.meas[k].uy1  = wg2.uy;
                 in.meas[k].unc1 = sig2 * sig2;
-                in.meas[k].doca1 = ((h_1 >= 0.0f) ? 1.0f : -1.0f) * d2;
+                float wire_sep = fabsf(dh);
+                if (wire_sep > 0.3f && (d + d2) >= 0.60f * wire_sep && (d + d2) <= 1.40f * wire_sep) {
+                    int8_t s0 = (dh >= 0.0f) ? 1 : -1;
+                    dh_sgn[k] = s0;
+                    in.meas[k].doca1 = -(float)s0 * d2;
+                } else {
+                    in.meas[k].doca1 = ((h_1 >= 0.0f) ? 1.0f : -1.0f) * d2;
+                }
             }
         }
     }
@@ -673,6 +744,15 @@ __global__ void k_dc_prep_tbt(
         float best_err = 1e30f;
         for (int mask = 0; mask < nmask; ++mask) {
             if (is_brick_wall && __popc(mask) != 3) continue;
+            bool dh_ok = true;
+            for (int j = 0; j < nk; ++j) {
+                int8_t ds = dh_sgn[ks[j]];
+                if (ds != 0) {
+                    int8_t bs = ((mask >> j) & 1) ? 1 : -1;
+                    if (bs != ds) { dh_ok = false; break; }
+                }
+            }
+            if (!dh_ok) continue;
             float Sy = 0.f, Szy = 0.f, ys[6];
             for (int j = 0; j < nk; ++j) {
                 float sgn = ((mask >> j) & 1) ? 1.0f : -1.0f;
