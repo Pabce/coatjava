@@ -20,22 +20,25 @@ struct CVTMeasSurf {
     int32_t passive;
     int32_t layer;
     int32_t sector;
-    // Plane (mm) or Cylinder (R in px)
+    // Plane point (mm) or Cylinder radius R (mm) in px
     float px, py, pz;
     float nx, ny, nz;
-    // Strip origin & unit dir (mm) for BST, or measured z/phi in sx for BMT
+    // Strip origin & unit dir (mm) for BST
     float sx, sy, sz;
     float ux, uy, uz;
-    float meas;   // target measurement (0 for BST strip line, z_meas for BMT-C, phi_meas for BMT-Z)
-    float err;    // sigma (mm or rad)
-    float t_ov_x0;// radiation length thickness for MCS process noise
+    float meas;    // target measurement (0 for BST/beamspot, z_mm for BMT-C, raw phi_rad for BMT-Z)
+    float err;     // sigma (mm or rad)
+    float t_ov_x0; // radiation length thickness for Highland MCS process noise Q
+    float trza;    // t * rho * (Z/A) [g/mm^2] for exact COATJAVA Bethe-Bloch dE/dx
+    float I_GeV;   // mean excitation energy I [GeV]
+    float lor_c;   // BMT-Z Lorentz shift coefficient [rad] at |Bz|=50 kG (0 for non-BMT-Z)
 };
 
 struct CVTTrackInput {
     int32_t n_meas;
     int32_t max_iter;
     float   xb, yb, zref; // mm
-    float   mass;         // GeV/c^2
+    float   mass;         // GeV/c^2 (0.13957 for CVTFP pion, 0.938272 for CVTSP proton)
     float   d_rho, phi0, kappa, dz, tanL, alpha; // mm, rad, 1/(GeV/c), mm, -, mm*GeV/c
     float   cov[25];
     CVTMeasSurf surf[CVT_KF_MAX_MEAS];
@@ -48,6 +51,11 @@ struct CVTTrackOutput {
     double chi2;
     int32_t ndf;
     int32_t fit_failed;
+    // Exact smoothed KF trajectory at BST layers 1..6 (k=4..9) and BMT layers 1..6 (k=12..17) [mm]
+    float   trj_bst_x[6], trj_bst_y[6], trj_bst_z[6];
+    float   trj_bmt_x[6], trj_bmt_y[6], trj_bmt_z[6];
+    uint8_t trj_bst_ok[6];
+    uint8_t trj_bmt_ok[6];
 };
 
 void launch_cvt_kf_fp32(const MagFieldDev& mf, int n_tracks,

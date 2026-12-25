@@ -9,6 +9,7 @@ AR        ?= ar
 
 GENCODE   ?= -gencode arch=compute_70,code=sm_70 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90
 NVCCFLAGS ?= -O3 -std=c++17 $(GENCODE) --use_fast_math
+NVCCFLAGS_NOFM ?= -O3 -std=c++17 $(GENCODE)
 
 COATJAVA_HOME ?= /sps/lbno/pbarham/acceptance_map_regeneration_20260814/software/coatjava-10.0.7-opt-0e55e44
 JNI_INC       ?= $(shell dirname $$(find /usr/lib/jvm -name jni.h 2>/dev/null | head -n 1))
@@ -31,6 +32,7 @@ COMMON_INC    := -Iinclude -Inative/include -I$(HIPO_INC)
 NATIVE_CU_SRCS := \
 	src/cuda_magfield.cu \
 	src/cuda_dc_kf.cu \
+	src/cuda_cvt_kf.cu \
 	src/cuda_mltd.cu \
 	native/src/cuda_dc_pipeline.cu \
 	native/src/cuda_detectors_eb.cu \
@@ -66,7 +68,9 @@ native: $(NATIVE_LIB) $(NATIVE_BIN)
 $(OBJ_DIR)/cuda_magfield.o: src/cuda_magfield.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
 $(OBJ_DIR)/cuda_dc_kf.o: src/cuda_dc_kf.cu $(HEADERS) | $(OBJ_DIR)
-	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
+	$(NVCC) $(NVCCFLAGS_NOFM) -dc $(COMMON_INC) -c $< -o $@
+$(OBJ_DIR)/cuda_cvt_kf.o: src/cuda_cvt_kf.cu $(HEADERS) | $(OBJ_DIR)
+	$(NVCC) $(NVCCFLAGS_NOFM) -dc $(COMMON_INC) -c $< -o $@
 $(OBJ_DIR)/cuda_mltd.o: src/cuda_mltd.cu $(HEADERS) | $(OBJ_DIR)
 	$(NVCC) $(NVCCFLAGS) -dc $(COMMON_INC) -c $< -o $@
 $(OBJ_DIR)/cuda_dc_pipeline.o: native/src/cuda_dc_pipeline.cu $(HEADERS) | $(OBJ_DIR)

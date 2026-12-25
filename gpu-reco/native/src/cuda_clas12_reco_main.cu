@@ -64,13 +64,13 @@ static void upload_raw_batch(const HostRawBatch& h, RawEventBatch& d, std::vecto
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: cuda-clas12-reco <in.mc.hipo> <out.recon.hipo> [max_events=-1] [kf_mode=2]\n");
+        std::fprintf(stderr, "Usage: cuda-clas12-reco <in.mc.hipo> <out.recon.hipo> [max_events=-1] [kf_mode=0]\n");
         return 2;
     }
     std::string in_path  = argv[1];
     std::string out_path = argv[2];
     int max_ev  = (argc >= 4) ? std::atoi(argv[3]) : -1;
-    int kf_mode = (argc >= 5) ? std::atoi(argv[4]) : 2; // 0=exact, 1=turbo, 2=airfast(exact-bwd!)
+    int kf_mode = (argc >= 5) ? std::atoi(argv[4]) : 0; // 0=exact COATJAVA, 1=turbo, 2=airfast
 
     const char* cj_dir = "/sps/lbno/pbarham/acceptance_map_regeneration_20260814/software/coatjava-10.0.7-opt-0e55e44";
     const char* data_dir = "/sps/lbno/pbarham/warp_speed_20261222/gpu-reco/data";
@@ -146,6 +146,11 @@ int main(int argc, char** argv) {
     int32_t*     d_ncnd; cudaMalloc(&d_ncnd, nEv * sizeof(int32_t));
     CDTrackCand* d_cd_trks; cudaMalloc(&d_cd_trks, (size_t)nEv * MAX_CD_TRK_PER_EV * sizeof(CDTrackCand));
     int32_t*     d_n_cd;    cudaMalloc(&d_n_cd, nEv * sizeof(int32_t));
+    int max_cvt = nEv * 5 * MAX_CD_TRK_PER_EV;
+    CVTTrackInput*  d_cvt_in;  cudaMalloc(&d_cvt_in,  (size_t)max_cvt * sizeof(CVTTrackInput));
+    CVTTrackOutput* d_cvt_out; cudaMalloc(&d_cvt_out, (size_t)max_cvt * sizeof(CVTTrackOutput));
+    CVTTrackMap*    d_cvt_map; cudaMalloc(&d_cvt_map, (size_t)max_cvt * sizeof(CVTTrackMap));
+    int32_t*        d_n_cvt;   cudaMalloc(&d_n_cvt,   sizeof(int32_t));
 
     RecoOutputBatch d_out{};
     d_out.n_events = nEv;
@@ -189,7 +194,7 @@ int main(int argc, char** argv) {
     if (n_hb > max_fd) n_hb = max_fd;
     cudaEventRecord(ev_t[3]);
 
-    if (n_hb > 0) launch_dc_kf_fp32(mf.dev, zb, n_hb, d_hb_in, d_hb_out, kf_mode);
+    if (n_hb > 0) launch_dc_kf_fp64(mf.dev, zb, n_hb, d_hb_in, d_hb_out, kf_mode);
     cudaEventRecord(ev_t[4]);
 
     launch_detectors_clustering(d_raw, calib.dev, d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc, d_ctof, d_nctof, d_cnd, d_ncnd);
@@ -200,13 +205,38 @@ int main(int argc, char** argv) {
     launch_dc_prep_tbt(d_raw, mf.dev, calib.dev, n_hb, d_hb_in, d_hb_out, d_fd_trks, d_tb_in, d_tb_map, d_n_tb);
     int32_t n_tb = 0;
     cudaMemcpy(&n_tb, d_n_tb, sizeof(int32_t), cudaMemcpyDeviceToHost);
-    if (n_tb > 0) launch_dc_kf_fp32(mf.dev, zb, n_tb, d_tb_in, d_tb_out, kf_mode);
+    if (n_tb > 0) launch_dc_kf_fp64(mf.dev, zb, n_tb, d_tb_in, d_tb_out, kf_mode);
     cudaEventRecord(ev_t[5]);
 
     if (n_tb > 0) launch_dc_swim_surfaces(mf.dev, calib.dev, n_tb, d_tb_map, d_tb_out, d_fd_trks);
     cudaEventRecord(ev_t[6]);
 
-    launch_cvt_reconstruction(d_raw, mf.dev, calib.dev, d_cd_trks, d_n_cd);
+    int max_cvt_fp = nEv * MAX_CD_TRK_PER_EV;
+    cudaMemset(d_n_cvt, 0, sizeof(int32_t));
+    launch_cvt_reconstruction(d_raw, mf.dev, calib.dev, d_cd_trks, d_n_cd,
+                              d_cvt_in, d_cvt_map, d_n_cvt, max_cvt_fp);
+    int32_t n_cvt_fp = 0;
+    cudaMemcpy(&n_cvt_fp, d_n_cvt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    if (n_cvt_fp > max_cvt_fp) n_cvt_fp = max_cvt_fp;
+    int32_t n_cvt = n_cvt_fp;
+    if (n_cvt_fp > 0) {
+        launch_cvt_kf_fp32(mf.dev, n_cvt_fp, d_cvt_in, d_cvt_out);
+        launch_cvt_finalize(mf.dev, calib.dev, n_cvt_fp, d_cvt_map, d_cvt_in, d_cvt_out, d_cd_trks);
+        int max_cvt_sp = max_cvt - n_cvt_fp;
+        cudaMemset(d_n_cvt, 0, sizeof(int32_t));
+        launch_cvt_search_missing_and_prep_sp(
+            d_raw, mf.dev, calib.dev, d_cd_trks, d_n_cd,
+            d_cvt_in, d_cvt_out,
+            d_cvt_in + n_cvt_fp, d_cvt_map + n_cvt_fp, d_n_cvt, max_cvt_sp);
+        int32_t n_cvt_sp = 0;
+        cudaMemcpy(&n_cvt_sp, d_n_cvt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        if (n_cvt_sp > max_cvt_sp) n_cvt_sp = max_cvt_sp;
+        n_cvt += n_cvt_sp;
+        if (n_cvt_sp > 0) {
+            launch_cvt_kf_fp32(mf.dev, n_cvt_sp, d_cvt_in + n_cvt_fp, d_cvt_out + n_cvt_fp);
+            launch_cvt_finalize(mf.dev, calib.dev, n_cvt_sp, d_cvt_map + n_cvt_fp, d_cvt_in + n_cvt_fp, d_cvt_out + n_cvt_fp, d_cd_trks);
+        }
+    }
     cudaEventRecord(ev_t[7]);
 
     launch_event_builder_and_match(d_raw, calib.dev, d_fd_trks, d_ev_fd, d_ev_nfd, d_cd_trks, d_n_cd,
@@ -282,8 +312,8 @@ int main(int argc, char** argv) {
     double gpu_ms_ev = ms_gpu_tot / nEv;
     double e2e_ms_ev = e2e_ms / nEv;
     std::printf("\n==========================================================================\n");
-    std::printf("[cuda-clas12-reco v5.2] events=%d kf_mode=%d | init=%.1fms | VRAM=%.0fMB\n",
-        nEv, kf_mode, init_ms, vram_used_mb);
+    std::printf("[cuda-clas12-reco v6.0] events=%d kf_mode=%d | init=%.1fms | VRAM=%.0fMB | CVT_KF=%d\n",
+        nEv, kf_mode, init_ms, vram_used_mb, n_cvt);
     std::printf("  Counts: combos=%d HB_trks=%d TB_trks=%d | REC::Particle=%d (e-=%d, p_FD=%d, p_CD=%d, pi+FD=%d, pi-FD=%d)\n",
         n_combos, n_hb, n_tb, tot_p, tot_e, tot_pfd, tot_pcd, tot_pipfd, tot_pimfd);
     std::printf("  GPU Kernels: seg+MLTD=%.2fms | HB_KF=%.2fms | T2D+TB_KF=%.2fms | Swim=%.2fms | Det+CVT=%.2fms | EB+Match=%.2fms\n",

@@ -254,11 +254,74 @@ __device__ __noinline__ void transport_z(
             Real min_air = (Mode == 2) ? (Real)1.5 : (Real)2.5;
             stepSize = fmin(max_air, fmax(min_air, (Real)1.6 / (st.B + (Real)0.15)));
         } else {
-            if (X0_cur < (Real)100.0 || fabs(st.B - BatMeas) > (Real)0.01) stepSize = (Real)1.0;
-            else if (fabs(st.B - BatMeas) < (Real)0.0001 && stepSize < (Real)4.0) stepSize *= (Real)2;
+            // Exact COATJAVA StateVecsDoca.java:227 adaptive step rule!
+            if (fabs(st.B - BatMeas) < (Real)0.0001) stepSize *= (Real)2;
         }
         BatMeas = st.B;
     }
+}
+
+template<typename Real>
+__device__ __forceinline__ Real det4x4_kf(
+    Real a00, Real a01, Real a02, Real a03,
+    Real a10, Real a11, Real a12, Real a13,
+    Real a20, Real a21, Real a22, Real a23,
+    Real a30, Real a31, Real a32, Real a33)
+{
+    Real s0 = a00 * a11 - a10 * a01;
+    Real s1 = a00 * a12 - a10 * a02;
+    Real s2 = a00 * a13 - a10 * a03;
+    Real s3 = a01 * a12 - a11 * a02;
+    Real s4 = a01 * a13 - a11 * a03;
+    Real s5 = a02 * a13 - a12 * a03;
+    Real c5 = a22 * a33 - a32 * a23;
+    Real c4 = a21 * a33 - a31 * a23;
+    Real c3 = a21 * a32 - a31 * a22;
+    Real c2 = a20 * a33 - a30 * a23;
+    Real c1 = a20 * a32 - a30 * a22;
+    Real c0 = a20 * a31 - a30 * a21;
+    return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+}
+
+// Exact COATJAVA Matrix5x5.inverse() for symmetric 5x5 covariance (returns false if |det| < 1e-30 or non-finite!)
+template<typename Real>
+__device__ __noinline__ bool inv_sym5x5_cofactor(const SymCov5<Real>& in, SymCov5<Real>& out)
+{
+    Real a[5][5];
+    a[0][0]=in.c[0]; a[0][1]=in.c[1]; a[0][2]=in.c[2]; a[0][3]=in.c[3]; a[0][4]=in.c[4];
+    a[1][0]=in.c[1]; a[1][1]=in.c[5]; a[1][2]=in.c[6]; a[1][3]=in.c[7]; a[1][4]=in.c[8];
+    a[2][0]=in.c[2]; a[2][1]=in.c[6]; a[2][2]=in.c[9]; a[2][3]=in.c[10];a[2][4]=in.c[11];
+    a[3][0]=in.c[3]; a[3][1]=in.c[7]; a[3][2]=in.c[10];a[3][3]=in.c[12];a[3][4]=in.c[13];
+    a[4][0]=in.c[4]; a[4][1]=in.c[8]; a[4][2]=in.c[11];a[4][3]=in.c[13];a[4][4]=in.c[14];
+
+    Real cof[15];
+    int idx = 0;
+    #pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        int r0 = (i == 0) ? 1 : 0;
+        int r1 = (i <= 1) ? 2 : 1;
+        int r2 = (i <= 2) ? 3 : 2;
+        int r3 = (i <= 3) ? 4 : 3;
+        #pragma unroll
+        for (int j = i; j < 5; ++j) {
+            int c0 = (j == 0) ? 1 : 0;
+            int c1 = (j <= 1) ? 2 : 1;
+            int c2 = (j <= 2) ? 3 : 2;
+            int c3 = (j <= 3) ? 4 : 3;
+            Real d4 = det4x4_kf(
+                a[r0][c0], a[r0][c1], a[r0][c2], a[r0][c3],
+                a[r1][c0], a[r1][c1], a[r1][c2], a[r1][c3],
+                a[r2][c0], a[r2][c1], a[r2][c2], a[r2][c3],
+                a[r3][c0], a[r3][c1], a[r3][c2], a[r3][c3]);
+            cof[idx++] = (((i + j) & 1) ? -d4 : d4);
+        }
+    }
+    Real det = a[0][0]*cof[0] + a[0][1]*cof[1] + a[0][2]*cof[2] + a[0][3]*cof[3] + a[0][4]*cof[4];
+    if (fabs(det) < (Real)1e-30) return false;
+    Real inv_det = (Real)1 / det;
+    #pragma unroll
+    for (int k = 0; k < 15; ++k) out.c[k] = cof[k] * inv_det;
+    return true;
 }
 
 template<typename Real, int Mode>
@@ -271,31 +334,51 @@ __device__ __noinline__ bool filter_single_hit(
     Real h, H0, H1;
     wire_h_H(st.x, st.y, x0, y0, ux, uy, h, H0, H1);
 
-    Real v0 = cov.c[0] * H0 + cov.c[1] * H1;
-    Real v1 = cov.c[1] * H0 + cov.c[5] * H1;
-    Real v2 = cov.c[2] * H0 + cov.c[6] * H1;
-    Real v3 = cov.c[3] * H0 + cov.c[7] * H1;
-    Real v4 = cov.c[4] * H0 + cov.c[8] * H1;
+    Real K0, K1, K2, K3, K4;
+    if constexpr (Mode == 0) {
+        // Exact COATJAVA KFitterDoca.java:199-259 filterCovMat (Matrix5x5.inverse with |det|<1e-30 guard!)
+        SymCov5<Real> cinv, cfilt;
+        if (!inv_sym5x5_cofactor(cov, cinv)) return false;
+        Real invV = (Real)1 / V;
+        cinv.c[0] += H0 * H0 * invV;
+        cinv.c[1] += H0 * H1 * invV;
+        cinv.c[5] += H1 * H1 * invV;
+        if (!inv_sym5x5_cofactor(cinv, cfilt)) return false;
+        cov = cfilt;
+        K0 = (H0 * cov.c[0] + H1 * cov.c[1]) * invV;
+        K1 = (H0 * cov.c[1] + H1 * cov.c[5]) * invV;
+        K2 = (H0 * cov.c[2] + H1 * cov.c[6]) * invV;
+        K3 = (H0 * cov.c[3] + H1 * cov.c[7]) * invV;
+        K4 = (H0 * cov.c[4] + H1 * cov.c[8]) * invV;
+    } else {
+        Real v0 = cov.c[0] * H0 + cov.c[1] * H1;
+        Real v1 = cov.c[1] * H0 + cov.c[5] * H1;
+        Real v2 = cov.c[2] * H0 + cov.c[6] * H1;
+        Real v3 = cov.c[3] * H0 + cov.c[7] * H1;
+        Real v4 = cov.c[4] * H0 + cov.c[8] * H1;
 
-    Real S = V + H0 * v0 + H1 * v1;
-    if (S <= (Real)1e-30 || isnan(S)) return false;
-    Real invS = (Real)1 / S;
+        Real S = V + H0 * v0 + H1 * v1;
+        if (S <= (Real)1e-30 || isnan(S)) return false;
+        Real invS = (Real)1 / S;
 
-    cov.c[0]  -= invS * v0 * v0;
-    cov.c[1]  -= invS * v0 * v1;
-    cov.c[2]  -= invS * v0 * v2;
-    cov.c[3]  -= invS * v0 * v3;
-    cov.c[4]  -= invS * v0 * v4;
-    cov.c[5]  -= invS * v1 * v1;
-    cov.c[6]  -= invS * v1 * v2;
-    cov.c[7]  -= invS * v1 * v3;
-    cov.c[8]  -= invS * v1 * v4;
-    cov.c[9]  -= invS * v2 * v2;
-    cov.c[10] -= invS * v2 * v3;
-    cov.c[11] -= invS * v2 * v4;
-    cov.c[12] -= invS * v3 * v3;
-    cov.c[13] -= invS * v3 * v4;
-    cov.c[14] -= invS * v4 * v4;
+        cov.c[0]  -= invS * v0 * v0;
+        cov.c[1]  -= invS * v0 * v1;
+        cov.c[2]  -= invS * v0 * v2;
+        cov.c[3]  -= invS * v0 * v3;
+        cov.c[4]  -= invS * v0 * v4;
+        cov.c[5]  -= invS * v1 * v1;
+        cov.c[6]  -= invS * v1 * v2;
+        cov.c[7]  -= invS * v1 * v3;
+        cov.c[8]  -= invS * v1 * v4;
+        cov.c[9]  -= invS * v2 * v2;
+        cov.c[10] -= invS * v2 * v3;
+        cov.c[11] -= invS * v2 * v4;
+        cov.c[12] -= invS * v3 * v3;
+        cov.c[13] -= invS * v3 * v4;
+        cov.c[14] -= invS * v4 * v4;
+
+        K0 = v0 * invS; K1 = v1 * invS; K2 = v2 * invS; K3 = v3 * invS; K4 = v4 * invS;
+    }
 
     // Exact COATJAVA KFitterDoca.java:267-274 sign resolution for ALL modes (Mode 0, 1, 2):
     // Double hits & |doca|>=0.5 keep pre-solved L/R sign; single hits with |doca|<0.5 dynamically follow sign(h)!
@@ -308,27 +391,36 @@ __device__ __noinline__ bool filter_single_hit(
         signMeas = signH;
     }
     Real innov = signMeas * fabs(doca_meas) - signH * fabs(h);
-    Real scale = innov * invS;
 
-    st.x  += v0 * scale;
-    st.y  += v1 * scale;
-    st.tx += v2 * scale;
-    st.ty += v3 * scale;
-    st.Q  += v4 * scale;
+    st.x  += K0 * innov;
+    st.y  += K1 * innov;
+    st.tx += K2 * innov;
+    st.ty += K3 * innov;
+    st.Q  += K4 * innov;
     return true;
 }
 
 template<typename Real, int Mode>
 __device__ __forceinline__ void filter_layer(const DCMeasLayer& m, KFState<Real>& st, SymCov5<Real>& cov, bool& failed) {
-    if (isnan(st.x) || isnan(st.y) || isnan(st.tx) || isnan(st.ty) || isnan(st.Q)) {
+    if (isnan(st.x) || isnan(st.y) || isnan(st.tx) || isnan(st.ty) || isnan(st.Q) ||
+        !isfinite(st.x) || !isfinite(st.y) || !isfinite(st.tx) || !isfinite(st.ty) ||
+        fabs(st.tx) > (Real)1e4 || fabs(st.ty) > (Real)1e4) {
         failed = true; return;
     }
     bool has2 = (m.doca1 > -98.0f);
+    KFState<Real> st_orig = st;
     if (!filter_single_hit<Real, Mode>((Real)m.doca0, (Real)m.unc0, (Real)m.x0_0, (Real)m.y0_0,
                            (Real)m.ux0, (Real)m.uy0, has2, st, cov)) return;
     if (has2) {
-        filter_single_hit<Real, Mode>((Real)m.doca1, (Real)m.unc1, (Real)m.x0_1, (Real)m.y0_1,
-                          (Real)m.ux1, (Real)m.uy1, true, st, cov);
+        if (!filter_single_hit<Real, Mode>((Real)m.doca1, (Real)m.unc1, (Real)m.x0_1, (Real)m.y0_1,
+                          (Real)m.ux1, (Real)m.uy1, true, st, cov)) {
+            st = st_orig; // Exact KFitterDoca.java:297: return before committing x_filt if hit-2 filterCovMat is null!
+        }
+    }
+    if (isnan(st.x) || isnan(st.y) || isnan(st.tx) || isnan(st.ty) || isnan(st.Q) ||
+        !isfinite(st.x) || !isfinite(st.y) || !isfinite(st.tx) || !isfinite(st.ty) ||
+        fabs(st.tx) > (Real)1e4 || fabs(st.ty) > (Real)1e4) {
+        failed = true;
     }
 }
 

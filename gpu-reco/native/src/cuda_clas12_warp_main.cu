@@ -94,14 +94,14 @@ static void build_host_mc_header(const std::vector<LundEvent>& lunds, int nEv, H
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: cuda-clas12-warp <in.lund> <out.recon.hipo|NONE> [max_events=-1] [seed=42] [kf_mode=2] [repeat_batches=1] [mc_cap=10] [n_gpus=1]\n");
+        std::fprintf(stderr, "Usage: cuda-clas12-warp <in.lund> <out.recon.hipo|NONE> [max_events=-1] [seed=42] [kf_mode=0] [repeat_batches=1] [mc_cap=10] [n_gpus=1]\n");
         return 2;
     }
     if (std::string(argv[1]) == "--shards") {
         // Persistent-GPU multi-shard production mode: init Sim + Reco ONCE, stream shards lo..hi zero-copy in VRAM!
-        // Usage: cuda-clas12-warp --shards <lund_fmt> <out_fmt> <lo> <hi> [seed_base=100000] [kf_mode=2] [mc_cap=0]
+        // Usage: cuda-clas12-warp --shards <lund_fmt> <out_fmt> <lo> <hi> [seed_base=100000] [kf_mode=0] [mc_cap=0]
         if (argc < 6) {
-            std::fprintf(stderr, "Usage: cuda-clas12-warp --shards <lund_fmt> <out_fmt> <lo> <hi> [seed_base=100000] [kf_mode=2] [mc_cap=0]\n");
+            std::fprintf(stderr, "Usage: cuda-clas12-warp --shards <lund_fmt> <out_fmt> <lo> <hi> [seed_base=100000] [kf_mode=0] [mc_cap=0]\n");
             return 2;
         }
         std::string lund_fmt = argv[2];
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
         int lo = std::atoi(argv[4]);
         int hi = std::atoi(argv[5]);
         uint64_t seed_base = (argc >= 7) ? std::strtoull(argv[6], nullptr, 10) : 100000ULL;
-        int kf_mode        = (argc >= 8) ? std::atoi(argv[7]) : 2;
+        int kf_mode        = (argc >= 8) ? std::atoi(argv[7]) : 0;
         int mc_cap         = (argc >= 9) ? std::atoi(argv[8]) : 0;
 
         const std::string sim_data  = "/sps/lbno/pbarham/warp_speed_20261222/gpu-detsim/data";
@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
         double vram_mb = (double)(tb - fb) / (1024.0 * 1024.0);
         double tot_gpu = tot_sim + tot_reco;
         std::printf("\n================================================================================\n");
-        std::printf("[CUDA-CLAS12-WARP v5.2 (DetSim v2.2 x Reco v5.2) ZERO-COPY VRAM] 1x %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
+        std::printf("[CUDA-CLAS12-WARP v6.0 (DetSim v2.3 x Reco v6.0) ZERO-COPY VRAM] 1x %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
         std::printf("  Shards %d..%d: %ld events | Init=%.1fms | Peak VRAM=%.0f MB\n", lo, hi, tot_ev, init_ms, vram_mb);
         std::printf("  Sim=%.1fms (%.0f ev/s) | Reco=%.1fms (%.0f ev/s) | Combined GPU-ONLY=%.1fms (%.0f ev/s, %.4f ms/ev)\n",
                     tot_sim, tot_ev/(tot_sim*1e-3), tot_reco, tot_ev/(tot_reco*1e-3),
@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
     std::string out_path  = argv[2];
     int max_ev    = (argc >= 4) ? std::atoi(argv[3]) : -1;
     uint64_t seed = (argc >= 5) ? std::strtoull(argv[4], nullptr, 10) : 42ULL;
-    int kf_mode   = (argc >= 6) ? std::atoi(argv[5]) : 2;
+    int kf_mode   = (argc >= 6) ? std::atoi(argv[5]) : 0;
     int repeats   = (argc >= 7) ? std::atoi(argv[6]) : 1;
     int mc_cap    = (argc >= 8) ? std::atoi(argv[7]) : 0;
     int n_gpus    = (argc >= 9) ? std::atoi(argv[8]) : 1;
@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         double gpu_ev_s = nEv / (avg_gpu * 1e-3);
         double e2e_ev_s = nEv / (e2e_batch_ms * 1e-3);
         std::printf("\n================================================================================\n");
-        std::printf("[CUDA-CLAS12-WARP v5.2 (DetSim v2.2 x Reco v5.2) ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
+        std::printf("[CUDA-CLAS12-WARP v6.0 (DetSim v2.3 x Reco v6.0) ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
                     prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0*1024.0*1024.0));
         std::printf("  Batch: %d ev x %d = %d total events | Init=%.1fms | Peak VRAM=%.0f MB\n",
                     nEv, repeats, nEv * repeats, init_ms, vram_mb);
@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
     double wall_e2e_ms = wall_run_ms + lund_ms;
     double wall_ev_s = total_ev / (wall_e2e_ms * 1e-3);
     std::printf("\n================================================================================\n");
-    std::printf("[CUDA-CLAS12-WARP v5.2 (DetSim v2.2 x Reco v5.2) MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
+    std::printf("[CUDA-CLAS12-WARP v6.0 (DetSim v2.3 x Reco v6.0) MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
                 n_gpus, prop.name, prop.major, prop.minor);
     std::printf("  Total: %ld events (%d GPUs x %d ev x %d batches) | Init+Warmup=%.1fms | Peak VRAM/GPU=%.0f MB\n",
                 total_ev, n_gpus, nEv, repeats, wall_init_ms, max_vram);
