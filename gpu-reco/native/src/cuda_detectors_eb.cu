@@ -1222,7 +1222,7 @@ __global__ void k_cvt_reconstruction(
             float w_bst_use = 0.65f + 0.55f * hi_frac;
             float w_bmt_use = 1.35f + 0.65f * hi_frac;
             float r_vtx = fmaxf(0.0f, p_est_cd - 0.30f);
-            double w_vtx = 2.20 + 55.0 * (double)(r_vtx * r_vtx);
+            double w_vtx = 1.70 + 55.0 * (double)(r_vtx * r_vtx);
             bool use_free_d0 = true;
             double Sxx = 0., Sxy = 0., Syy = 0., Sxr = 0., Syr = 0.;
             double gx[24], gy[24], gw[24];
@@ -1373,11 +1373,12 @@ __global__ void k_cvt_reconstruction(
         {
             float p_z2 = fmaxf(0.20f, pT * sqrtf(1.0f + tanL * tanL));
             float bp_z2 = (p_z2 * p_z2) / sqrtf(p_z2 * p_z2 + 0.93827f * 0.93827f);
-            float ws2 = 1.0f / (0.405f * 0.405f);
+            float s_ws2 = (p_z2 < 0.45f) ? 0.395f : 0.445f;
+            float ws2 = 1.0f / (s_ws2 * s_ws2);
             float sec_z2 = sqrtf(1.0f + 0.5f * tanL * tanL);
-            // Compute exact 3D solenoid magnetic-mirror dz_mir(R) = z_rk4(R) - (z0 + tanL * helix_s(R)) for p < 0.52!
+            // Compute exact 3D solenoid magnetic-mirror dz_mir(R) = z_rk4(R) - (z0 + tanL * helix_s(R)) for p < 0.62!
             float dz_mir[32] = {};
-            if (p_z2 < 0.52f && fabsf(Bz_T) > 1.0f && n_zc >= 2) {
+            if (p_z2 < 0.62f && fabsf(Bz_T) > 1.0f && n_zc >= 2) {
                 float cosL_m = rsqrtf(1.0f + tanL * tanL), sinL_m = tanL * cosL_m;
                 float mx = cal.xb, my = cal.yb, mz = z0;
                 float mux = cosf(phi0) * cosL_m, muy = sinf(phi0) * cosL_m, muz = sinL_m;
@@ -1457,7 +1458,7 @@ __global__ void k_cvt_reconstruction(
         // Simultaneously fits ALL 6 BST stereo wafers + 3 BMT-Z + 3 BMT-C cylinders in exact 3D solenoid (Bx,By,Bz) fringe field!
         {
             float p_pre = pT * sqrtf(1.0f + tanL * tanL);
-            if (p_pre >= 0.52f && p_pre < 6.0f && fabsf(Bz_T) > 1.0f) {
+            if (p_pre >= 0.62f && p_pre < 6.0f && fabsf(Bz_T) > 1.0f) {
                 struct RKMeas {
                     uint8_t is_bmt; // 0=BST wafer, 1=BMT-Z cylinder, 2=BMT-C cylinder
                     int8_t  lay;    // BST lay 0..5, or BMT bl_idx
@@ -1668,7 +1669,7 @@ __global__ void k_cvt_reconstruction(
                                 rhub = 0.12f;
                             } else {
                                 float sd_c = 0.035f * fabsf(tL_rk);
-                                sdet = fmaxf(0.022f, sqrtf(rm[m].x0 * rm[m].x0 + sd_c * sd_c));
+                                float sdet_cmin = (p_pre > 0.90f) ? 0.036f : 0.022f; sdet = fmaxf(sdet_cmin, sqrtf(rm[m].x0 * rm[m].x0 + sd_c * sd_c));
                                 smcs = (0.014f + 0.020f * fmaxf(0.0f, inv_bp - 1.25f)) * (rm[m].r_ref / 16.0f) * inv_bp * sqrtf(1.0f + 0.5f * tL_rk * tL_rk);
                                 rhub = 0.24f;
                             }
@@ -2373,7 +2374,7 @@ __global__ void k_cvt_reconstruction(
             for (int cs = 0; cs < 3; ++cs) {
                 if (bc_ov[cs] >= 0 && used_z[bc_ov[cs]]) shares_bmtc = true;
             }
-            for (int ar = 0; ar < n_acc_rz && !shares_bmtc; ++ar) {
+            if (!(n_svt_cross >= 3 && n_bmtz >= 2 && n_bmt_in >= 2)) for (int ar = 0; ar < n_acc_rz && !shares_bmtc; ++ar) {
                 int s_p = acc_rz_sec[ar];
                 int nbz_p = (has_bz[s_p][0]?1:0) + (has_bz[s_p][1]?1:0) + (has_bz[s_p][2]?1:0);
                 if (nbz_p < 1) continue;
@@ -3008,8 +3009,8 @@ __global__ void k_event_builder_and_match(
                 float E_rec = sqrtf(trk.p * trk.p + m_h * m_h);
                 float b_rec = trk.p / E_rec;
                 // Exact Bethe-Bloch inner target+pipe dE/dx (1/sin_th cylindrical path, unclamped low-p) + full CTOF effective path!
-                float dE_in = fminf(0.045f, (0.00114f / (b_rec * b_rec * sin_th)) *
-                                            (1.0f + 0.04f * logf(fmaxf(b_rec * b_rec / (1.001f - b_rec * b_rec), 0.1f))));
+                float dE_in = fminf(0.045f, (0.00116f / (b_rec * b_rec * sin_th)) *
+                                            (1.0f + 0.04f * logf(fmaxf(b_rec * b_rec / (1.001f - b_rec * b_rec), 0.1f)) - 0.14f * b_rec * b_rec));
                 float E_vtx = E_rec + dE_in;
                 p_vtx_h = sqrtf(fmaxf(1e-6f, E_vtx * E_vtx - m_h * m_h));
                 b_vtx_h = p_vtx_h / E_vtx;
