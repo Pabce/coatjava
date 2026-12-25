@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
 
     launch_detectors_clustering(d_raw, calib.dev, d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc, d_ctof, d_nctof, d_cnd, d_ncnd);
     if (n_hb > 0) {
-        launch_dc_hb_beta(d_raw, calib.dev, d_raw.n_events, d_hb_out, d_fd_trks, d_ev_fd, d_ev_nfd,
+        launch_dc_hb_beta(d_raw, mf.dev, calib.dev, d_raw.n_events, d_hb_out, d_fd_trks, d_ev_fd, d_ev_nfd,
                           d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc);
     }
     launch_dc_prep_tbt(d_raw, mf.dev, calib.dev, n_hb, d_hb_in, d_hb_out, d_fd_trks, d_tb_in, d_tb_map, d_n_tb);
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
     double gpu_ms_ev = ms_gpu_tot / nEv;
     double e2e_ms_ev = e2e_ms / nEv;
     std::printf("\n==========================================================================\n");
-    std::printf("[cuda-clas12-reco v2.0] events=%d kf_mode=%d | init=%.1fms | VRAM=%.0fMB\n",
+    std::printf("[cuda-clas12-reco v5.0] events=%d kf_mode=%d | init=%.1fms | VRAM=%.0fMB\n",
         nEv, kf_mode, init_ms, vram_used_mb);
     std::printf("  Counts: combos=%d HB_trks=%d TB_trks=%d | REC::Particle=%d (e-=%d, p_FD=%d, p_CD=%d, pi+FD=%d, pi-FD=%d)\n",
         n_combos, n_hb, n_tb, tot_p, tot_e, tot_pfd, tot_pcd, tot_pipfd, tot_pimfd);

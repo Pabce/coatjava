@@ -193,7 +193,7 @@ bool Clas12GpuRecoEngine::reconstructDeviceBatch(
     launch_detectors_clustering(d_raw, d.calib.dev, d.d_ftof, d.d_nftof, d.d_ecal, d.d_necal,
                                 d.d_htcc, d.d_nhtcc, d.d_ctof, d.d_nctof, d.d_cnd, d.d_ncnd);
     if (n_hb > 0) {
-        launch_dc_hb_beta(d_raw, d.calib.dev, nEv, d.d_hb_out, d.d_fd_trks, d.d_ev_fd, d.d_ev_nfd,
+        launch_dc_hb_beta(d_raw, d.mf.dev, d.calib.dev, nEv, d.d_hb_out, d.d_fd_trks, d.d_ev_fd, d.d_ev_nfd,
                           d.d_ftof, d.d_nftof, d.d_ecal, d.d_necal, d.d_htcc, d.d_nhtcc);
     }
     launch_dc_prep_tbt(d_raw, d.mf.dev, d.calib.dev, n_hb, d.d_hb_in, d.d_hb_out, d.d_fd_trks,

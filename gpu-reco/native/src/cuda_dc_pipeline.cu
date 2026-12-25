@@ -38,9 +38,11 @@ __global__ void k_dc_segments_and_combos(
         int w = raw.dc_tdc.component[i] - 1;
         int t = raw.dc_tdc.tdc[i];
         int ord = raw.dc_tdc.order[i];
-        // Accept normal MC hits (order == 2 or 0) with valid TDC
+        // Accept normal MC hits (order == 2 or 0) with valid TDC and good CCDB wire_status == 0
         if (s == sec && l >= 0 && l < 36 && w >= 0 && w < 112 && t > -200 && t < 2500 && ord < 30) {
-            if (t < sm_tdc[l][w]) sm_tdc[l][w] = (int16_t)t;
+            if ((int)cal.dc_wires[(sec * 36 + l) * 112 + w].status == 0) {
+                if (t < sm_tdc[l][w]) sm_tdc[l][w] = (int16_t)t;
+            }
         }
     }
     __syncthreads();
@@ -840,7 +842,7 @@ __device__ __forceinline__ void tilted_to_lab_hb(
 //   Feeds exact beta into TBT KF MCS Q_ms ~ 1/(p*beta)^2 AND FittedHit.calcDeltaDocaBeta!
 // =========================================================================
 __global__ void k_dc_hb_beta(
-    RawEventBatch raw, CalibDev cal, int n_events,
+    RawEventBatch raw, MagFieldDev mf, CalibDev cal, int n_events,
     const DCTrackOutput* __restrict__ hb_out,
     FDTrackCand* __restrict__ fd_trks,
     const int32_t* __restrict__ ev_fd_ids,
@@ -871,6 +873,7 @@ __global__ void k_dc_hb_beta(
     float trk_ft_t[MAX_FD_TRK_PER_EV];
     float trk_ft_path[MAX_FD_TRK_PER_EV];
     int8_t trk_has_ft[MAX_FD_TRK_PER_EV];
+    int8_t trk_has_ft_trig[MAX_FD_TRK_PER_EV];
     float trk_ec_e[MAX_FD_TRK_PER_EV];
     float trk_ht_nphe[MAX_FD_TRK_PER_EV];
 
@@ -878,7 +881,7 @@ __global__ void k_dc_hb_beta(
         int tid = ev_fd_ids[ev * MAX_FD_TRK_PER_EV + m];
         const DCTrackOutput& ho = hb_out[tid];
         FDTrackCand& fc = fd_trks[tid];
-        trk_ok[m] = 0; trk_has_ft[m] = 0; trk_ec_e[m] = 0.0f; trk_ht_nphe[m] = 0.0f;
+        trk_ok[m] = 0; trk_has_ft[m] = 0; trk_has_ft_trig[m] = 0; trk_ec_e[m] = 0.0f; trk_ht_nphe[m] = 0.0f;
         trk_p[m] = 1.0f; trk_q[m] = 0;
         fc.hb_beta = 1.0f;
         if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 10000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) continue;
@@ -890,11 +893,60 @@ __global__ void k_dc_hb_beta(
 
         int sec = fc.sec;
         int sec0 = sec - 1;
-        float lx0, ly0, lz0, lxf, lyf, lzf, uxf, uyf, uzf;
+        float lx0, ly0, lz0, ux0, uy0, uz0, lxf, lyf, lzf, uxf, uyf, uzf;
         tilted_to_lab_hb(sec, (float)ho.x0, (float)ho.y0, (float)ho.z0, lx0, ly0, lz0);
+        float n0 = rsqrtf(1.0f + (float)(ho.tx0*ho.tx0 + ho.ty0*ho.ty0));
+        tilted_to_lab_hb(sec, (float)ho.tx0 * n0, (float)ho.ty0 * n0, n0, ux0, uy0, uz0);
         tilted_to_lab_hb(sec, (float)ho.xf, (float)ho.yf, (float)ho.zf, lxf, lyf, lzf);
         float nf = rsqrtf(1.0f + (float)(ho.txf*ho.txf + ho.tyf*ho.tyf));
         tilted_to_lab_hb(sec, (float)ho.txf * nf, (float)ho.tyf * nf, nf, uxf, uyf, uzf);
+
+        // Exact HitBasedTrkg Vtx0 sanity check: fast backward RK4 swim from DC1 to beamline
+        // Mirrors COATJAVA HBTrack.calcTrajectory() failing when HB Vtx0 is wild (|vz|>55 or r>25 cm)!
+        {
+            float sx = lx0, sy = ly0, sz = lz0;
+            float sux = -ux0, suy = -uy0, suz = -uz0;
+            float qp_b = -(float)q / fmaxf(p, 0.08f);
+            float best_r2 = 1e9f, bvx = sx, bvy = sy, bvz = sz;
+            const float hb_h = 8.0f;
+            auto hb_acc = [&](float x, float y, float z, float u_x, float u_y, float u_z,
+                              float& ax, float& ay, float& az) {
+                float bx, by, bz;
+                magfield_lab_kG(mf, x, y, z, bx, by, bz);
+                float c = qp_b * 0.000299792458f;
+                ax = c * (u_y * bz - u_z * by);
+                ay = c * (u_z * bx - u_x * bz);
+                az = c * (u_x * by - u_y * bx);
+            };
+            for (int st = 0; st < 32; ++st) {
+                float a1x,a1y,a1z, a2x,a2y,a2z, a3x,a3y,a3z, a4x,a4y,a4z;
+                hb_acc(sx, sy, sz, sux, suy, suz, a1x, a1y, a1z);
+                float u2x = sux + 0.5f*hb_h*a1x, u2y = suy + 0.5f*hb_h*a1y, u2z = suz + 0.5f*hb_h*a1z;
+                hb_acc(sx + 0.5f*hb_h*sux, sy + 0.5f*hb_h*suy, sz + 0.5f*hb_h*suz, u2x, u2y, u2z, a2x, a2y, a2z);
+                float u3x = sux + 0.5f*hb_h*a2x, u3y = suy + 0.5f*hb_h*a2y, u3z = suz + 0.5f*hb_h*a2z;
+                hb_acc(sx + 0.5f*hb_h*u2x, sy + 0.5f*hb_h*u2y, sz + 0.5f*hb_h*u2z, u3x, u3y, u3z, a3x, a3y, a3z);
+                float u4x = sux + hb_h*a3x, u4y = suy + hb_h*a3y, u4z = suz + hb_h*a3z;
+                hb_acc(sx + hb_h*u3x, sy + hb_h*u3y, sz + hb_h*u3z, u4x, u4y, u4z, a4x, a4y, a4z);
+                sx += (hb_h/6.0f)*(sux + 2.0f*u2x + 2.0f*u3x + u4x);
+                sy += (hb_h/6.0f)*(suy + 2.0f*u2y + 2.0f*u3y + u4y);
+                sz += (hb_h/6.0f)*(suz + 2.0f*u2z + 2.0f*u3z + u4z);
+                sux += (hb_h/6.0f)*(a1x + 2.0f*a2x + 2.0f*a3x + a4x);
+                suy += (hb_h/6.0f)*(a1y + 2.0f*a2y + 2.0f*a3y + a4y);
+                suz += (hb_h/6.0f)*(a1z + 2.0f*a2z + 2.0f*a3z + a4z);
+                float rn = rsqrtf(sux*sux + suy*suy + suz*suz);
+                sux *= rn; suy *= rn; suz *= rn;
+                float r2 = (sx - cal.xb)*(sx - cal.xb) + (sy - cal.yb)*(sy - cal.yb);
+                if (sz < 200.0f) {
+                    if (r2 < best_r2) { best_r2 = r2; bvx = sx; bvy = sy; bvz = sz; }
+                    else break;
+                }
+                if (sz < -120.0f) break;
+            }
+            if (fabsf(bvz) > 55.0f || best_r2 > 625.0f || (bvx*bvx + bvy*bvy + bvz*bvz > 175.0f*175.0f && bvz > 0.0f)) {
+                trk_ok[m] = 0;
+                continue;
+            }
+        }
 
         // Straight-line vertex->DC1 path estimate + DC path (accurate to < 1% for HB beta!)
         float dx0 = lx0 - cal.xb, dy0 = ly0 - cal.yb, dz0 = lz0 - cal.tz;
@@ -922,7 +974,7 @@ __global__ void k_dc_hb_beta(
         for (int po = 0; po < 3 && !trk_has_ft[m]; ++po) {
             int pan = pan_order[po], want_lay = lay_order[po];
             if (!ft_ok[pan]) continue;
-            float best_d = 32.0f;
+            float best_d = 20.0f; // CCDB 18.0 cm + 2 cm straight-line DC3->FTOF HB fringe margin
             int best_k = -1;
             for (int k = 0; k < n_ft; ++k) {
                 if (ev_ft[k].sec != sec || ev_ft[k].layer != want_lay) continue;
@@ -933,6 +985,7 @@ __global__ void k_dc_hb_beta(
             }
             if (best_k >= 0) {
                 trk_has_ft[m] = 1;
+                trk_has_ft_trig[m] = (want_lay == 1 || want_lay == 2) ? 1 : 0; // Exact EventBuilder.java:484!
                 trk_ft_t[m] = ev_ft[best_k].time;
                 trk_ft_path[m] = ft_p[pan];
             }
@@ -976,7 +1029,7 @@ __global__ void k_dc_hb_beta(
     int trig_pri = -1;
     float trig_p = -1.0f;
     for (int m = 0; m < nfd; ++m) {
-        if (!trk_ok[m] || !trk_has_ft[m]) continue;
+        if (!trk_ok[m] || !trk_has_ft_trig[m]) continue;
         int pri = 0;
         if (trk_q[m] < 0 && trk_ec_e[m] >= 0.06f && trk_ht_nphe[m] >= 2.0f) pri = 4;
         else if (trk_q[m] < 0 && trk_ec_e[m] >= 0.06f) pri = 3;
@@ -994,6 +1047,15 @@ __global__ void k_dc_hb_beta(
         if (st_raw > 50.0f && st_raw < 250.0f) {
             st_hb = 124.25f + roundf((st_raw - 124.25f) / 4.008f) * 4.008f;
         }
+    }
+
+    // Exact DCTBEngine.java:72: if RECHB::Event has no startTime (trig_m < 0), skip TBT for this event!
+    if (trig_m < 0) {
+        for (int m = 0; m < nfd; ++m) {
+            int tid = ev_fd_ids[ev * MAX_FD_TRK_PER_EV + m];
+            fd_trks[tid].hb_beta = -1.0f;
+        }
+        return;
     }
 
     // Assign exact beta_hb per HB track (clamped [0.15, 1.0], pion fallback when unmatched or beta < 0.15)
@@ -1030,6 +1092,7 @@ __global__ void k_dc_prep_tbt(
 
     const DCTrackOutput& ho = hb_out[i];
     if (ho.fit_failed || isnan(ho.chi2) || ho.chi2 > 10000.0 || fabs(ho.Qf) < 0.04 || fabs(ho.Qf) > 12.0) return;
+    if (fd_trks[i].hb_beta < 0.0f) return; // Exact DCTBEngine.java:72 (no HB startTime)!
 
     int tb_idx = atomicAdd(n_tb, 1);
     tb_map[tb_idx] = i;
@@ -1555,7 +1618,7 @@ void launch_dc_select_and_seed_hb(
 }
 
 void launch_dc_hb_beta(
-    const RawEventBatch& d_raw, const CalibDev& cal, int n_events,
+    const RawEventBatch& d_raw, const MagFieldDev& mf, const CalibDev& cal, int n_events,
     const DCTrackOutput* d_hb_out, FDTrackCand* d_fd_trks,
     const int32_t* d_ev_fd_ids, const int32_t* d_ev_n_fd,
     const FTOFCluster* d_ftof, const int32_t* d_nftof,
@@ -1565,7 +1628,7 @@ void launch_dc_hb_beta(
 {
     if (n_events <= 0) return;
     k_dc_hb_beta<<<(n_events + 127) / 128, 128, 0, stream>>>(
-        d_raw, cal, n_events, d_hb_out, d_fd_trks, d_ev_fd_ids, d_ev_n_fd,
+        d_raw, mf, cal, n_events, d_hb_out, d_fd_trks, d_ev_fd_ids, d_ev_n_fd,
         d_ftof, d_nftof, d_ecal, d_necal, d_htcc, d_nhtcc);
 }
 

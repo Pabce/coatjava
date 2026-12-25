@@ -12,7 +12,7 @@ static constexpr int MAX_SEG_PER_SL    = 12;
 static constexpr int MAX_COMBO_PER_SEC = 192;
 static constexpr int MAX_FD_TRK_PER_EV = 12;
 static constexpr int MAX_CD_TRK_PER_EV = 12;
-static constexpr int MAX_FTOF_CL_PER_EV = 24;
+static constexpr int MAX_FTOF_CL_PER_EV = 32;
 static constexpr int MAX_ECAL_CL_PER_EV = 24;
 static constexpr int MAX_HTCC_CL_PER_EV = 12;
 static constexpr int MAX_CTOF_CL_PER_EV = 16;
@@ -68,8 +68,10 @@ struct CDTrackCand {
     float chi2;
     float r7_x, r7_y, r7_z, e7;
     float r12_x, r12_y, r12_z, e12;
-    float ctof_x, ctof_y, ctof_z, ctof_path;
+    float ctof_x, ctof_y, ctof_z, ctof_ux, ctof_uy, ctof_uz, ctof_path;
     float cnd_x, cnd_y, cnd_z, cnd_path;
+    float cnd_x2, cnd_y2, cnd_z2, cnd_x3, cnd_y3, cnd_z3;
+    uint8_t cnd_ok;
 };
 
 struct FTOFCluster {
@@ -122,7 +124,7 @@ void launch_dc_select_and_seed_hb(
     int max_fd_trks, cudaStream_t stream = 0);
 
 void launch_dc_hb_beta(
-    const RawEventBatch& d_raw, const CalibDev& cal, int n_events,
+    const RawEventBatch& d_raw, const MagFieldDev& mf, const CalibDev& cal, int n_events,
     const DCTrackOutput* d_hb_out, FDTrackCand* d_fd_trks,
     const int32_t* d_ev_fd_ids, const int32_t* d_ev_n_fd,
     const FTOFCluster* d_ftof, const int32_t* d_nftof,
