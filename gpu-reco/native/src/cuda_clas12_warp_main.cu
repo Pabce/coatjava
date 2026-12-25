@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
         double vram_mb = (double)(tb - fb) / (1024.0 * 1024.0);
         double tot_gpu = tot_sim + tot_reco;
         std::printf("\n================================================================================\n");
-        std::printf("[CUDA-CLAS12-WARP v5.1 (DetSim v2.2 x Reco v5.1) ZERO-COPY VRAM] 1x %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
+        std::printf("[CUDA-CLAS12-WARP v5.2 (DetSim v2.2 x Reco v5.2) ZERO-COPY VRAM] 1x %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
         std::printf("  Shards %d..%d: %ld events | Init=%.1fms | Peak VRAM=%.0f MB\n", lo, hi, tot_ev, init_ms, vram_mb);
         std::printf("  Sim=%.1fms (%.0f ev/s) | Reco=%.1fms (%.0f ev/s) | Combined GPU-ONLY=%.1fms (%.0f ev/s, %.4f ms/ev)\n",
                     tot_sim, tot_ev/(tot_sim*1e-3), tot_reco, tot_ev/(tot_reco*1e-3),
@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         double gpu_ev_s = nEv / (avg_gpu * 1e-3);
         double e2e_ev_s = nEv / (e2e_batch_ms * 1e-3);
         std::printf("\n================================================================================\n");
-        std::printf("[CUDA-CLAS12-WARP v5.1 (DetSim v2.2 x Reco v5.1) ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
+        std::printf("[CUDA-CLAS12-WARP v5.2 (DetSim v2.2 x Reco v5.2) ZERO-COPY VRAM] 1x %s (SM %d.%d, %d SMs, %.1f GB)\n",
                     prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0*1024.0*1024.0));
         std::printf("  Batch: %d ev x %d = %d total events | Init=%.1fms | Peak VRAM=%.0f MB\n",
                     nEv, repeats, nEv * repeats, init_ms, vram_mb);
@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
     double wall_e2e_ms = wall_run_ms + lund_ms;
     double wall_ev_s = total_ev / (wall_e2e_ms * 1e-3);
     std::printf("\n================================================================================\n");
-    std::printf("[CUDA-CLAS12-WARP v5.1 (DetSim v2.2 x Reco v5.1) MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
+    std::printf("[CUDA-CLAS12-WARP v5.2 (DetSim v2.2 x Reco v5.2) MULTI-GPU ZERO-COPY VRAM] %dx %s (SM %d.%d)\n",
                 n_gpus, prop.name, prop.major, prop.minor);
     std::printf("  Total: %ld events (%d GPUs x %d ev x %d batches) | Init+Warmup=%.1fms | Peak VRAM/GPU=%.0f MB\n",
                 total_ev, n_gpus, nEv, repeats, wall_init_ms, max_vram);

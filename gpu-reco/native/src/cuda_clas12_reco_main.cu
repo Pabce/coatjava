@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
     double gpu_ms_ev = ms_gpu_tot / nEv;
     double e2e_ms_ev = e2e_ms / nEv;
     std::printf("\n==========================================================================\n");
-    std::printf("[cuda-clas12-reco v5.1] events=%d kf_mode=%d | init=%.1fms | VRAM=%.0fMB\n",
+    std::printf("[cuda-clas12-reco v5.2] events=%d kf_mode=%d | init=%.1fms | VRAM=%.0fMB\n",
         nEv, kf_mode, init_ms, vram_used_mb);
     std::printf("  Counts: combos=%d HB_trks=%d TB_trks=%d | REC::Particle=%d (e-=%d, p_FD=%d, p_CD=%d, pi+FD=%d, pi-FD=%d)\n",
         n_combos, n_hb, n_tb, tot_p, tot_e, tot_pfd, tot_pcd, tot_pipfd, tot_pimfd);

@@ -1101,7 +1101,7 @@ __global__ void k_dc_prep_tbt(
     const FDTrackCand& fc = fd_trks[i];
     int sec0 = fc.sec - 1;
     // Exact 2*wpdist (cm) for SL 1..6 (matching COATJAVA Constants.wpdist)
-    const float cell_sz[6] = {0.772320f, 0.800000f, 1.243812f, 1.317194f, 1.870280f, 1.955964f};
+    const float cell_sz[6] = {0.7722f, 0.7880f, 1.2614f, 1.3262f, 1.8424f, 1.9194f};
 
     float beta_hb = fmaxf(0.15f, fminf(1.0f, fc.hb_beta));
     in.is_tbt = 1;
@@ -1149,7 +1149,7 @@ __global__ void k_dc_prep_tbt(
         // Note: ho.traj_h0[k] = h_trk_wire = signed distance from wire to HB track!
         h_perp[k] = ho.traj_h0[k];
         // Exact COATJAVA FittedHit.get_PosErr() + CCDB /calibration/dc/signal_generation/doca_resolution (p1=0.16,p2=0.005,p3=0.1,p4=0.8)!
-        float dmaxa = cell_sz[sl] * cosf((30.0f - a_red) * 0.0174532925f) * ((sl < 2) ? 1.032f : 1.000f);
+        float dmaxa = cell_sz[sl] * cosf((30.0f - a_red) * 0.0174532925f) * ((sl < 2) ? 1.038f : 1.030f);
         auto calc_doca_sig = [&](float dd) -> float {
             float x = dd / fmaxf(dmaxa, 0.5f);
             float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
